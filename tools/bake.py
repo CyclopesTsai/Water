@@ -46,19 +46,52 @@ def spectrum(seed, heading, spread, lo, hi, power=2.0, n=N):
     return noise * directional * band * k ** -power
 
 
+def displacement(H):
+    """Gerstner 式水平位移的方向場，標準差正規化為 1 像素。
+
+    水面上的點往波峰聚攏（h = cos kx 時位移是 -sin kx），波峰才會變尖；
+    位移方向反過來的話，變尖的會是波谷。
+    """
+    kx, ky, k = modes(H.shape[0])
+    k = np.where(k == 0, 1, k)
+    dx = field(1j * kx / k * H)
+    dy = field(1j * ky / k * H)
+    norm = np.hypot(dx, dy).std()
+    return dx / norm, dy / norm
+
+
+def jacobian(dx, dy):
+    """位移後的面積比：越接近 0 表示波面越接近折疊，也就是浪頭要碎的地方。"""
+    xx = (np.roll(dx, -1, 1) - np.roll(dx, 1, 1)) / 2
+    yy = (np.roll(dy, -1, 0) - np.roll(dy, 1, 0)) / 2
+    xy = (np.roll(dx, -1, 0) - np.roll(dx, 1, 0)) / 2
+    yx = (np.roll(dy, -1, 1) - np.roll(dy, 1, 1)) / 2
+    return (1 + xx) * (1 + yy) - xy * yx
+
+
+def sharpness(H, wanted, floor=.15):
+    """在波面不折疊（Jacobian 最小值不低於 floor）的前提下，盡量接近想要的尖銳度。"""
+    dx, dy = displacement(H)
+    if jacobian(dx * wanted, dy * wanted).min() >= floor:
+        return wanted
+    lo, hi = 0., wanted
+    for _ in range(24):
+        mid = (lo + hi) / 2
+        lo, hi = (mid, hi) if jacobian(dx * mid, dy * mid).min() >= floor else (lo, mid)
+    return lo
+
+
+def warp(a, dx, dy):
+    n = a.shape[0]
+    y, x = np.mgrid[0:n, 0:n].astype(float)
+    return map_coordinates(a, [y - dy, x - dx], order=1, mode='grid-wrap')
+
+
 def chop(H, strength):
     """Gerstner 式的水平位移：波峰變尖、波谷變寬。回傳位移場與變形後的高度。"""
-    n = H.shape[0]
-    kx, ky, k = modes(n)
-    k = np.where(k == 0, 1, k)
-    dx = field(-1j * kx / k * H)
-    dy = field(-1j * ky / k * H)
-    h = field(H)
-    amount = strength / np.hypot(dx, dy).std()
-    dx, dy = dx * amount, dy * amount
-    y, x = np.mgrid[0:n, 0:n].astype(float)
-    warped = map_coordinates(h, [y - dy, x - dx], order=1, mode='grid-wrap')
-    return dx, dy, warped
+    dx, dy = displacement(H)
+    dx, dy = dx * strength, dy * strength
+    return dx, dy, warp(field(H), dx, dy)
 
 
 def slope(h):
@@ -72,9 +105,21 @@ def save_gray(name, a, quality=82):
         OUT / f'{name}.webp', quality=quality, method=6)
 
 
-def wave(name, seed, heading, lo=3, hi=48, sharp=4.5):
+# 每張紋理只放一個窄波帶（波長相差約 3.5 倍）。短波交給貼得更密的層，
+# 它們在 CSS 裡各自依色散關係移動，小漣漪才不會黏在長浪上一起滑。
+BAND = dict(lo=3, hi=11)
+# 主湧浪：白沫要用同一個波，才會落在畫面上看得到的浪頭上。波峰拉尖、波谷放寬，上限是波面不折疊
+SWELL = dict(seed=11, heading=0, sharp=11)
+
+
+def swell_spectrum():
+    return spectrum(SWELL['seed'], SWELL['heading'], spread=4, **BAND)
+
+
+def wave(name, seed, heading, sharp=4.5):
     """面向鏡頭的斜面看進深水偏暗，背向鏡頭的斜面反射低空偏亮：灰階就是沿視線的斜率。"""
-    H = spectrum(seed, heading, spread=4, lo=lo, hi=hi)
+    H = spectrum(seed, heading, spread=4, **BAND)
+    sharp = sharpness(H, sharp)
     _, _, h = chop(H, strength=sharp)
     hx, hy = slope(h)
     shade = hy + .25 * hx
@@ -82,37 +127,90 @@ def wave(name, seed, heading, lo=3, hi=48, sharp=4.5):
 
 
 def foam():
-    """波面被水平位移擠到折疊（Jacobian 變小）的地方才會碎浪，白沫再往波後拖曳。"""
-    H = spectrum(71, 0, spread=5, lo=3, hi=40)
-    dx, dy, _ = chop(H, strength=11)
-    xx = (np.roll(dx, -1, 1) - np.roll(dx, 1, 1)) / 2
-    yy = (np.roll(dy, -1, 0) - np.roll(dy, 1, 0)) / 2
-    xy = (np.roll(dx, -1, 0) - np.roll(dx, 1, 0)) / 2
-    yx = (np.roll(dy, -1, 1) - np.roll(dy, 1, 1)) / 2
-    jacobian = (1 + xx) * (1 + yy) - xy * yx
-    edge = np.percentile(jacobian, 5.5)
-    crest = smoothstep(edge + .1, edge - .12, jacobian)
+    """白沫長在 wave-a 自己的波峰上：用同一個波譜算波面最擠的地方，跟著 wave-a 一起移動。
+
+    這裡只留浪頭和很短的後緣。浪頭過後留下的泡沫紋路移動得比波慢得多，
+    另外放在 foam-residue.webp，不能烘在這張跟著波走的紋理裡。
+    """
+    H = swell_spectrum()
+    dx, dy = displacement(H)
+    strength = sharpness(H, SWELL['sharp'])
+    dx, dy = dx * strength, dy * strength
+    jac = jacobian(dx, dy)
+    edge = np.percentile(jac, 6)
+    crest = smoothstep(edge + .12, edge - .1, jac)
     broken = field(spectrum(73, 0, spread=0, lo=8, hi=70, power=1.3))
     crest = crest * smoothstep(-.7, .9, broken / broken.std())
 
-    # 波往 +y 走，白沫留在波峰後方（-y），用週期邊界的單邊指數模糊拖出尾巴
+    # 波往 +y 走，後緣在波峰後方（-y），只拖很短一段
     kernel = np.zeros((N, N))
-    kernel[-np.arange(90), 0] = np.exp(-np.arange(90) / 26.)
+    kernel[-np.arange(28), 0] = np.exp(-np.arange(28) / 9.)
     trail = np.fft.ifft2(np.fft.fft2(crest) * np.fft.fft2(kernel / kernel.sum())).real
-    trail = gaussian_filter(trail, (2, 7), mode='wrap')
+    trail = gaussian_filter(trail, (1.5, 4), mode='wrap')
 
-    # 密度決定門檻：波峰處是整片白沫，拖尾則碎成網狀
+    # 密度決定門檻：浪頭是整片白沫，後緣碎成網狀；邊緣留 2–3 像素的衰減，不像剪紙
     lace = field(spectrum(72, 0, spread=0, lo=16, hi=240, power=1.5))
     lace = 1 - np.abs(lace) / lace.std() / 2
-    density = np.clip(gaussian_filter(crest, 1, mode='wrap') * 1.2 + trail * 3.6, 0, 1.15)
-    foam = smoothstep(1.02 - density, 1.3 - density, lace) * smoothstep(.02, .22, density)
+    density = np.clip(gaussian_filter(crest, 1, mode='wrap') * 1.25 + trail * 2.2, 0, 1.15)
+    foam = smoothstep(.98 - density, 1.42 - density, lace) * smoothstep(.02, .25, density)
+    foam = gaussian_filter(foam, 1.2, mode='wrap')
+
+    # 位移是在原本的座標算的，搬到 wave-a 變形後的位置，白沫才會落在看得到的浪頭上
+    foam = warp(foam, dx, dy)
     save_gray('foam', foam)
 
-    # 遠處的白沫不走濾鏡：斑塊先烘進透明度，CSS 只要平移一張圖
-    gate = field(spectrum(74, 0, spread=0, lo=1, hi=5, power=1.5))
-    alpha = foam * smoothstep(.1, .9, gate / gate.std())
+    # 遠處的白沫不走濾鏡：斑塊先烘進透明度，CSS 只要平移一張圖。
+    # 遠段一列有幾十格並排，長浪峰上的白沫會連成一條橫線，所以只留零星的短片段
+    gate = field(spectrum(74, 0, spread=0, lo=3, hi=10, power=1.5))
+    alpha = foam * smoothstep(.9, 1.8, gate / gate.std())
     Image.fromarray((np.dstack([np.ones((N, N, 3)), alpha]) * 255 + .5).astype(np.uint8)).save(
         OUT / 'foam-far.webp', quality=70, alpha_quality=70, method=6)
+
+
+def foam_gate():
+    """碎浪的閘門：約 10vh 的亮斑以群速度（波速的一半）前進，浪頭從後面追上、穿過時才碎。"""
+    a = field(spectrum(75, 0, spread=0, lo=2, hi=5, power=1.5, n=128))
+    save_gray('foam-gate', smoothstep(-.2, 1.7, a / a.std()), quality=70)
+
+
+def save_rgba(name, rgb, alpha, quality=72):
+    rgba = np.dstack([np.broadcast_to(rgb, alpha.shape + (3,)), alpha])
+    Image.fromarray((np.clip(rgba, 0, 1) * 255 + .5).astype(np.uint8)).save(
+        OUT / f'{name}.webp', quality=quality, alpha_quality=quality, method=6)
+
+
+def calm():
+    """平靜區：用接近中灰的半透明層壓住波浪的對比，等於局部降低振幅。
+
+    掠射角下平滑的水面反射較多天空，所以灰階略高於 0.5，遠處又比近處更亮一點。
+    """
+    a = field(spectrum(76, 0, spread=0, lo=1, hi=4, power=1.5, n=256))
+    alpha = smoothstep(.1, 1.5, a / a.std()) * .85
+    save_rgba('calm', np.full(3, 134 / 255), alpha)
+    save_rgba('calm-far', np.full(3, 140 / 255), alpha)
+
+
+def foam_residue():
+    """浪頭碎過以後留下的泡沫：一片片斑駁、有破洞的薄泡沫，沿風向（+y）略微拉長，外圈是偏青綠的曝氣水。
+
+    從低角度看，透視會把 y 方向壓扁好幾倍，細線會變成像字一樣的捲曲線條，所以這裡用片狀的泡沫，不用細線。
+    """
+    patches = field(spectrum(78, 0, spread=0, lo=2, hi=7, power=1.2))
+    patches = smoothstep(1.3, 2.6, patches / patches.std())
+    kx, ky, _ = modes()
+    k = np.hypot(kx, ky * 2.5)
+    k = np.where(k == 0, 1, k)
+    rng = np.random.default_rng(77)
+    band = smoothstep(14, 24, k) * (1 - smoothstep(120, 200, k))
+    holes = field((rng.normal(size=(N, N)) + 1j * rng.normal(size=(N, N))) * band * k ** -1.4)
+    holes = smoothstep(-.3, .9, holes / holes.std())
+    core = gaussian_filter(patches * holes, 1, mode='wrap') * .34
+    glow = gaussian_filter(patches, 6, mode='wrap') * .16
+    alpha = core + glow * (1 - core)
+    white = np.array([.9, .94, .96])
+    teal = np.array([.12, .62, .58])
+    rgb = (white * core[..., None] + teal * (glow * (1 - core))[..., None]) / np.maximum(alpha, 1e-4)[..., None]
+    save_rgba('foam-residue', rgb, alpha)
 
 
 def patch():
@@ -223,12 +321,15 @@ def clouds():
 
 JOBS = {
     # 方向是 CSS 位移向量的角度：(0,1)、(1,2)、(-1,2)、(1,1)、(-1,3)，循環才能剛好接回
-    'wave-a': lambda: wave('wave-a', 11, 0),
-    'wave-b': lambda: wave('wave-b', 12, 26.57),
+    'wave-a': lambda: wave('wave-a', SWELL['seed'], SWELL['heading'], sharp=SWELL['sharp']),
+    'wave-b': lambda: wave('wave-b', 12, 26.57, sharp=9),
     'wave-c': lambda: wave('wave-c', 13, -26.57),
     'wave-d': lambda: wave('wave-d', 14, 45, sharp=3),
     'wave-e': lambda: wave('wave-e', 15, -18.43, sharp=3),
     'foam': foam,
+    'foam-gate': foam_gate,
+    'foam-residue': foam_residue,
+    'calm': calm,
     'patch': patch,
     'glint': glint,
     'clouds': clouds,
@@ -237,4 +338,5 @@ JOBS = {
 if __name__ == '__main__':
     for name in sys.argv[1:] or JOBS:
         JOBS[name]()
-        print(name, (OUT / f'{name}.webp').stat().st_size // 1024, 'KB')
+        out = OUT / f'{name}.webp'
+        print(name, f'{out.stat().st_size // 1024} KB' if out.exists() else '')

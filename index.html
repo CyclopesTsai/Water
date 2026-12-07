@@ -11,54 +11,67 @@
 <body>
   <main class="scene" role="img" aria-label="晴朗白天的海面，遠方是積雲，一道道波浪朝鏡頭推進，浪頭碎成白沫，水面閃著陽光">
     <div class="camera">
-      <div class="sky">
-        <div class="clouds"></div>
-      </div>
+      <div class="roll">
+        <div class="pitch">
+          <div class="sky">
+            <div class="clouds"></div>
+          </div>
 
-      <div class="sea">
-        <div class="surface surface--far">
-          <div class="plane">
-            <div class="swell">
-              <i class="wave wave--a"></i>
-              <i class="wave wave--b"></i>
-              <i class="wave wave--c"></i>
-              <i class="wave wave--d"></i>
+          <div class="sea">
+            <div class="surface surface--far">
+              <div class="plane">
+                <div class="swell">
+                  <i class="wave wave--a"></i>
+                  <i class="wave wave--b"></i>
+                  <i class="wave wave--c"></i>
+                  <i class="wave wave--d"></i>
+                  <div class="lowres"><i class="wave wave--calm"></i></div>
+                </div>
+              </div>
             </div>
-          </div>
-        </div>
-        <div class="surface surface--near">
-          <div class="plane">
-            <div class="swell">
-              <i class="wave wave--a"></i>
-              <i class="wave wave--b"></i>
-              <i class="wave wave--c"></i>
-              <i class="wave wave--d"></i>
-              <i class="wave wave--light"></i>
+            <div class="surface surface--near">
+              <div class="plane">
+                <div class="swell">
+                  <i class="wave wave--a"></i>
+                  <i class="wave wave--b"></i>
+                  <i class="wave wave--c"></i>
+                  <i class="wave wave--d"></i>
+                  <div class="lowres"><i class="wave wave--light"></i></div>
+                  <div class="lowres"><i class="wave wave--calm"></i></div>
+                </div>
+                <div class="fine">
+                  <i class="wave wave--e"></i>
+                  <i class="wave wave--f"></i>
+                  <div class="lowres lowres--gust"><i class="wave wave--gust"></i></div>
+                </div>
+              </div>
             </div>
-            <div class="fine">
-              <i class="wave wave--e"></i>
-              <i class="wave wave--f"></i>
+
+            <div class="depth"></div>
+            <div class="tint"></div>
+
+            <div class="residue surface--near">
+              <div class="plane">
+                <i class="wave wave--residue"></i>
+              </div>
             </div>
+            <div class="spray surface--far">
+              <div class="plane">
+                <i class="wave wave--spray"></i>
+              </div>
+            </div>
+            <div class="foam surface--near">
+              <div class="plane">
+                <i class="wave wave--foam"></i>
+                <i class="wave wave--glint"></i>
+                <div class="lowres"><i class="wave wave--patch"></i></div>
+                <div class="lowres"><i class="wave wave--gate"></i></div>
+              </div>
+            </div>
+
+            <div class="haze"></div>
           </div>
         </div>
-
-        <div class="depth"></div>
-        <div class="tint"></div>
-
-        <div class="spray surface--far">
-          <div class="plane">
-            <i class="wave wave--spray"></i>
-          </div>
-        </div>
-        <div class="foam surface--near">
-          <div class="plane">
-            <i class="wave wave--foam"></i>
-            <i class="wave wave--glint"></i>
-            <i class="wave wave--patch"></i>
-          </div>
-        </div>
-
-        <div class="haze"></div>
       </div>
     </div>
   </main>

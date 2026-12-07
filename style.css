@@ -26,6 +26,11 @@
   :root { --soft: 6; --relief: url(#relief-4); }
 }
 
+/* 手機常見的 3 倍密度：不降的話，光是 375×812 的畫面就會超過 220 MB */
+@media (min-resolution: 3dppx) {
+  :root { --soft: 8; --relief: url(#relief-3); }
+}
+
 @media (min-resolution: 2dppx) and (min-width: 1700px) {
   :root { --soft: 7.5; --relief: url(#relief-3); }
 }
@@ -49,17 +54,39 @@ html, body {
   isolation: isolate;
 }
 
-/* 整個畫面像站在甲板上一樣緩慢起伏 */
+/*
+ * 整個畫面像站在甲板上一樣起伏。上下、側滾、前後分開在三層，週期互質，畫面不會每隔幾秒重複一次；
+ * 上下的週期等於主湧浪 wave-a 的週期（320vh ÷ 31s 的波速走過約 107vh 的波長）。
+ * 這三層只放 transform，不要加 filter 或 opacity，否則會變成另外一張要合成的圖層。
+ */
 .camera {
   position: absolute;
   inset: -4vh -2vw;
-  animation: bob 13s ease-in-out infinite;
+  animation: heave 10.4s ease-in-out infinite;
 }
 
-@keyframes bob {
-  0%, 100% { transform: translateY(-.6vh) rotate(-.2deg); }
-  35%      { transform: translateY(.8vh) rotate(.14deg); }
-  70%      { transform: translateY(-.2vh) rotate(.26deg); }
+.roll,
+.pitch {
+  position: absolute;
+  inset: 0;
+}
+
+.roll  { animation: roll 7.7s ease-in-out infinite; }
+.pitch { animation: pitch 12.9s ease-in-out infinite; }
+
+@keyframes heave {
+  0%, 100% { transform: translateY(-.6vh); }
+  50%      { transform: translateY(.7vh); }
+}
+
+@keyframes roll {
+  0%, 100% { transform: rotate(-.2deg); }
+  50%      { transform: rotate(.24deg); }
+}
+
+@keyframes pitch {
+  0%, 100% { transform: translateY(.25vh); }
+  50%      { transform: translateY(-.3vh); }
 }
 
 /* ---------- 天空 ---------- */
@@ -175,6 +202,11 @@ html, body {
   filter: contrast(3.2);
 }
 
+/* 遠處的波在畫面上很密，對比也該隨距離下降，否則海平線前會是一片均勻的細橫紋 */
+.surface--far .swell {
+  filter: contrast(2.4);
+}
+
 @supports not (font: -apple-system-body) {
   @media (hover: hover) {
     .surface--near .swell {
@@ -189,8 +221,8 @@ html, body {
  */
 .wave {
   --tile: 320vh;
-  --tile-x: calc(var(--tile) * var(--zoom) / var(--k));
-  --tile-y: calc(var(--tile) * var(--zoom) / var(--ky));
+  --tile-x: calc(var(--tile) * var(--zoom) / var(--k) / var(--lod, 1));
+  --tile-y: calc(var(--tile) * var(--zoom) / var(--ky) / var(--lod, 1));
   --from-x: 0;
   --move-x: 0;
   --move-y: 1;
@@ -264,7 +296,7 @@ html, body {
 
 .wave--f {
   --tile: 14vh;
-  --speed: 11s;
+  --speed: 6.5s;
   background-image: url(textures/wave-a.webp);
   opacity: .3;
 }
@@ -275,12 +307,59 @@ html, body {
   inset: 0;
   overflow: hidden;
   isolation: isolate;
-  opacity: .5;
+  opacity: .6;
   background: #808080;
   mix-blend-mode: hard-light;
   filter: contrast(2.4);
   -webkit-mask-image: linear-gradient(to bottom, transparent 30%, #000 68%);
   mask-image: linear-gradient(to bottom, transparent 30%, #000 68%);
+}
+
+/*
+ * 低頻紋理用不到全解析度：以 1/4 的尺寸光柵化再放大 4 倍，畫面看不出差別，記憶體只剩 1/16。
+ * 放大做在外層，--lod 讓裡面的紋理格子跟著縮小，平移量才不會被放大。
+ */
+.lowres {
+  --lod: 4;
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 25%;
+  height: 25%;
+  transform: scale(4);
+  transform-origin: 0 0;
+}
+
+/*
+ * 平靜區：接近中灰的半透明層疊在波浪平均之上、拉對比之前，等於局部降低振幅。
+ * 海面因此有一塊塊粗糙、平滑交錯的區域；平滑的地方反射較多天空，所以灰階略高於中灰。
+ */
+.wave--calm {
+  --tile: 900vh;
+  --move-x: 1;
+  --reach: 1;
+  --speed: 600s;
+  background-image: url(textures/calm.webp);
+}
+
+.surface--far .wave--calm {
+  background-image: url(textures/calm-far.webp);
+  opacity: .6;
+}
+
+/* 陣風：細波被一陣陣的風吹起又平息，順著風走得比平靜區快 */
+.wave--gust {
+  --tile: 500vh;
+  --from-x: 1;
+  --move-x: -1;
+  --move-y: 3;
+  --reach: 1;
+  --speed: 260s;
+  background-image: url(textures/calm.webp);
+}
+
+@media (hover: none) {
+  .lowres--gust { display: none; }
 }
 
 /* 雲影與陣風：非常大尺度、非常慢的明暗起伏，讓海面不會處處一樣 */
@@ -294,33 +373,55 @@ html, body {
 }
 
 /*
- * 灰階上色：先用 screen 墊高暗部（看進海水的顏色），再用 multiply 壓亮部（反射的天空）。
- * 兩者都隨距離變化：越遠掠射角越小，反射越強，對比也越低。
+ * 灰階上色是一個兩端的漸層映射：先 multiply D，再 screen W，結果是 W + 灰階 × D × (1 − W)。
+ * 灰階 0（面向鏡頭的斜面）得到 W，灰階 1（背向鏡頭的斜面）得到亮面的顏色，D 是兩者的差。
+ * 兩端都依菲涅耳 F = 0.02 + 0.98 (1 − sin θ)^5 混合海水色與 θ 方向反射的天空：
+ * 越遠掠射角越小，反射越多、對比越低；近處看進水裡，暗面帶一點青綠。
+ * 近處的亮面比單純的菲涅耳再亮一些，否則近景的浪幾乎看不出起伏。
+ * 停點是用 --eye: 200vh、--horizon: 34vh 算的，改鏡頭時要一起重算。
  */
 .depth {
   position: absolute;
   inset: 0;
-  mix-blend-mode: screen;
-  background: linear-gradient(to bottom, #5f8db4 0%, #2f6a98 7%, #0f4d78 26%, #07415f 60%, #063f56 100%);
+  mix-blend-mode: multiply;
+  background: linear-gradient(to bottom, #000 0%, #89949d 3%, #9facb3 10%, #93a5b2 20%, #67819f 41%, #375689 68%, #233769 95%, #233769 100%);
 }
 
 .tint {
   position: absolute;
   inset: 0;
-  mix-blend-mode: multiply;
-  background: linear-gradient(to bottom, #cfe4f4 0%, #a9d0ee 10%, #76b2e2 34%, #52a0d6 66%, #3f96cc 100%);
+  mix-blend-mode: screen;
+  background: linear-gradient(to bottom, #e3f0f8 0%, #abcbe2 3%, #588cbb 10%, #255c94 20%, #0f4171 41%, #0a3e66 68%, #094164 95%, #094164 100%);
 }
 
 /*
- * 浪花：紋理跟著長浪走，和慢慢移動的斑塊取平均後再用高對比切門檻，
- * 白沫只有兩者都夠亮才出現，消散時是碎開來，不會變成半透明的灰色。
+ * 浪頭碎過後留下的泡沫紋路，沿風向拉長。它不跟著波走，只以波速的約 1/8 漂流，
+ * 浪峰從底下穿過去。放在上色之後，外圈曝氣的青綠才不會被 multiply 吃掉。
+ */
+.residue {
+  position: absolute;
+  inset: 0;
+  perspective: var(--eye);
+  perspective-origin: 50% 0;
+}
+
+.wave--residue {
+  --tile: 260vh;
+  --speed: 200s;
+  background-image: url(textures/foam-residue.webp);
+}
+
+/*
+ * 浪花：紋理跟著長浪走，和慢慢移動的斑塊、以群速度前進的閘門取平均後再用高對比切門檻，
+ * 白沫只有三者都夠亮才出現，消散時是碎開來，不會變成半透明的灰色。
+ * 最後的 brightness 讓白沫偏冷白：screen 上去時底下的藍會透出一點。
  */
 .foam {
   mix-blend-mode: screen;
 }
 
 .foam .plane {
-  filter: brightness(.74) contrast(6);
+  filter: brightness(.75) contrast(4.5) brightness(.92);
   -webkit-mask-image: none;
   mask-image: none;
 }
@@ -334,14 +435,15 @@ html, body {
 }
 
 .wave--spray {
-  --tile: 230vh;
-  --speed: 22s;
+  --tile: 320vh;
+  --speed: 31s;
   background-image: url(textures/foam-far.webp);
 }
 
+/* 白沫是從 wave-a 的波譜算出來的，格子與速度必須跟 wave-a 一樣，才會落在同一道浪頭上 */
 .wave--foam {
-  --tile: 230vh;
-  --speed: 22s;
+  --tile: 320vh;
+  --speed: 31s;
   background-image: url(textures/foam.webp);
 }
 
@@ -351,26 +453,46 @@ html, body {
   --reach: 1;
   --speed: 130s;
   background-image: url(textures/patch.webp);
-  opacity: .5;
+  opacity: .333;
 }
 
-/* 陽光：微小的亮點和白沫共用同一道門檻，只在斑塊夠亮的地方閃爍 */
+/*
+ * 碎浪的閘門：深水波的能量以群速度（波速的一半）前進，所以碎浪區跟著波群走，
+ * 浪頭從後面追上、穿過閘門的那一兩秒才碎開。40vh ÷ 7.8s 正好是 wave-a 波速的一半。
+ */
+.wave--gate {
+  --tile: 40vh;
+  --speed: 7.8s;
+  background-image: url(textures/foam-gate.webp);
+  opacity: .25;
+}
+
+/*
+ * 陽光：微小的亮點和白沫共用同一道門檻，只在斑塊夠亮的地方閃爍。
+ * 太陽在左前方仰角 55°，鏡面反射要落進鏡頭，只有近處很陡的短波側面偶爾做得到，所以很淡。
+ */
 .wave--glint {
   --tile: 96vh;
   --speed: 21s;
   background-image: url(textures/glint.webp);
   mix-blend-mode: plus-lighter;
+  opacity: .3;
 }
 
 /* 海平線上的薄霧 */
 .haze {
   position: absolute;
   inset: 0;
-  background: linear-gradient(to bottom, rgb(220 236 247 / .55), rgb(190 220 238 / .12) 1.2vh, transparent 4vh);
+  background: linear-gradient(to bottom,
+    rgb(222 237 247 / .6),
+    rgb(205 228 243 / .32) 1.5vh,
+    rgb(190 220 238 / .12) 5vh,
+    rgb(190 220 238 / .04) 8vh,
+    transparent 11vh);
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .camera, .wave, .clouds { animation-play-state: paused; }
+  .camera, .roll, .pitch, .wave, .clouds { animation-play-state: paused; }
 }
 
 .filters { position: absolute; }
