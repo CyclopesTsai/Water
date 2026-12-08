@@ -97,28 +97,53 @@ html, body {
   height: var(--horizon);
   overflow: hidden;
   background:
+    /*
+     * 太陽在前方偏左 12°、仰角 20°（tools/bake.py 的 SUN），在畫面上緣之外：逆光。
+     * 換算成畫面位置是中線左邊 --eye × tan 12° ≈ 42.5vh、海平線上方 --eye × tan 20° ≈ 72.8vh。
+     */
+    radial-gradient(circle at calc(50% - 42.5vh) calc(100% - 72.8vh),
+      rgb(255 250 236 / .6),
+      rgb(255 246 228 / .26) 32vh,
+      rgb(255 246 228 / 0) 78vh),
+    /* 晴天的藍很飽和，往海平線才很快變淡發白；tools/bake.py 的 sky_color() 照抄這組停點 */
     linear-gradient(to bottom,
-      #2d72c2 0%,
-      #4a8fd6 38%,
-      #86bbe6 72%,
-      #c5e0f2 92%,
+      #2a7ad3 0%,
+      #3a8bdc 38%,
+      #6eafe5 70%,
+      #b5daf2 90%,
       #e3f0f8 100%);
 }
 
-/* 光線步進算出的雲景，寬度比畫面大，來回飄移的幅度才藏得住邊緣 */
+/*
+ * 光線步進算出的積雲，依距離烘成遠中近三張（tools/bake.py 的 CLOUD_LAYERS）。
+ * 風把所有雲往同一方向吹，速度一樣，但越近的雲在畫面上移得越快：
+ * 飄移幅度約與各層的代表距離（近 18、中 45、遠 110，單位約 400 m）成反比，三層之間才有視差。
+ * 寬度比畫面大，來回飄移的幅度才藏得住邊緣。
+ */
 .clouds {
+  --drift: 1%;
   position: absolute;
   left: 50%;
   bottom: 0;
   width: max(231vh, 130vw);
   aspect-ratio: 231 / 40;
-  background: url(textures/clouds.webp) 0 0 / 100% 100%;
-  animation: cloud-drift 280s ease-in-out infinite alternate;
+  background: url(textures/clouds-far.webp) 0 0 / 100% 100%;
+  animation: cloud-drift 320s ease-in-out infinite alternate;
+}
+
+.clouds--mid {
+  --drift: 2.4%;
+  background-image: url(textures/clouds-mid.webp);
+}
+
+.clouds--near {
+  --drift: 6%;
+  background-image: url(textures/clouds-near.webp);
 }
 
 @keyframes cloud-drift {
-  from { transform: translateX(-53%); }
-  to   { transform: translateX(-47%); }
+  from { transform: translateX(calc(-50% - var(--drift))); }
+  to   { transform: translateX(calc(-50% + var(--drift))); }
 }
 
 /* ---------- 海 ---------- */
@@ -387,11 +412,20 @@ html, body {
   background: linear-gradient(to bottom, #000 0%, #89949d 3%, #9facb3 10%, #93a5b2 20%, #67819f 41%, #375689 68%, #233769 95%, #233769 100%);
 }
 
+/*
+ * 太陽的倒影：鏡面反射落在海平線下 20°（畫面底部附近），往海平線收成一條窄光帶。
+ * 寬的一塊是近處的光暈，窄的一條是遠處掠射角下、反射率很高的那段。
+ */
 .tint {
   position: absolute;
   inset: 0;
   mix-blend-mode: screen;
-  background: linear-gradient(to bottom, #e3f0f8 0%, #abcbe2 3%, #588cbb 10%, #255c94 20%, #0f4171 41%, #0a3e66 68%, #094164 95%, #094164 100%);
+  background:
+    radial-gradient(ellipse 26vh 74vh at calc(50% - 42.5vh) 72.8vh,
+      rgb(255 236 205 / .22), rgb(255 236 205 / .07) 55%, transparent),
+    radial-gradient(ellipse 7vh 26vh at calc(50% - 42.5vh) 0,
+      rgb(255 242 220 / .4), transparent),
+    linear-gradient(to bottom, #e3f0f8 0%, #abcbe2 3%, #588cbb 10%, #255c94 20%, #0f4171 41%, #0a3e66 68%, #094164 95%, #094164 100%);
 }
 
 /*
@@ -469,26 +503,51 @@ html, body {
 
 /*
  * 陽光：微小的亮點和白沫共用同一道門檻，只在斑塊夠亮的地方閃爍。
- * 太陽在左前方仰角 55°，鏡面反射要落進鏡頭，只有近處很陡的短波側面偶爾做得到，所以很淡。
+ * 只有太陽方位附近的小波面能把陽光反射進鏡頭，所以閃點限制在一道楔形裡：
+ * 在海面上它是從鏡頭腳下朝太陽方位（偏左 12°，核心 ±5°、邊緣 ±12°）展開的扇形。
+ * 遮罩畫在平面座標裡，橫向被壓縮了 --ky / --k = 2.5 倍，所以角度是 atan(2.5 × tan θ)。
+ * 遮罩包住整層後要另外合成，plus-lighter 因此放在外層，不放在紋理上。
+ * 它排在斑塊與閘門之後，不被平均稀釋：光帶裡的閃點不必等碎浪的斑塊。
  */
-.wave--glint {
-  --tile: 96vh;
-  --speed: 21s;
-  background-image: url(textures/glint.webp);
+.glitter {
+  position: absolute;
+  inset: 0;
   mix-blend-mode: plus-lighter;
-  opacity: .3;
+  -webkit-mask-image: conic-gradient(from -75deg at 50% calc(100% + var(--near) / var(--ky)),
+    transparent 27deg, #000 38deg, #000 58deg, transparent 75deg);
+  mask-image: conic-gradient(from -75deg at 50% calc(100% + var(--near) / var(--ky)),
+    transparent 27deg, #000 38deg, #000 58deg, transparent 75deg);
+}
+
+.wave--glitter {
+  --tile: 160vh;
+  --speed: 50s;
+  background-image: url(textures/glitter.webp);
+}
+
+/* 第二層朝另一個方向走，兩層相加：閃點更密，交錯時忽明忽滅 */
+.wave--glitter-b {
+  --tile: 110vh;
+  --from-x: 1;
+  --move-x: -1;
+  --move-y: 3;
+  --reach: 1;
+  --speed: 140s;
+  mix-blend-mode: plus-lighter;
 }
 
 /* 海平線上的薄霧 */
 .haze {
   position: absolute;
   inset: 0;
-  background: linear-gradient(to bottom,
-    rgb(222 237 247 / .6),
-    rgb(205 228 243 / .32) 1.5vh,
-    rgb(190 220 238 / .12) 5vh,
-    rgb(190 220 238 / .04) 8vh,
-    transparent 11vh);
+  background:
+    radial-gradient(ellipse 44vh 7vh at calc(50% - 42.5vh) 0, rgb(255 246 230 / .35), transparent),
+    linear-gradient(to bottom,
+      rgb(222 237 247 / .6),
+      rgb(205 228 243 / .32) 1.5vh,
+      rgb(190 220 238 / .12) 5vh,
+      rgb(190 220 238 / .04) 8vh,
+      transparent 11vh);
 }
 
 @media (prefers-reduced-motion: reduce) {
