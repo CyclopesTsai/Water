@@ -421,14 +421,14 @@ def compose_cumulus(rng):
                               sx=sx, angle=rng.normal(0, .12), shear=rng.uniform(-.3, .3),
                               lift=rng.normal(0, .015), k=rng.uniform(.85, 1.), kind='cumulus', reach=sx * .8))
             if layer == 'near' and rng.random() < .6:
-                # 近處大雲邊上散著的碎雲，在左右兩側稍後方（遠一點的由 place_cumulus 補）
+                # 近處大雲邊上散著的碎雲：跟大雲差不多遠、在半腰的高度，才不會像從雲底垂下來的水滴
                 for _ in range(rng.integers(1, 4)):
                     side = rng.choice([-1, 1])
                     r = R * rng.uniform(.12, .3)
                     group.append(dict(x=u * y / 200 + side * R * (.7 * sx + .25) * rng.uniform(1.35, 1.9),
-                                      y=y + rng.uniform(.6, 1.2) * R, R=r,
+                                      y=y + rng.uniform(-.2, .3) * R, R=r,
                                       H=r * rng.uniform(.3, .55), sx=rng.uniform(1.4, 2.8),
-                                      angle=rng.normal(0, .3), shear=0., lift=rng.uniform(.05, .4),
+                                      angle=rng.normal(0, .3), shear=0., lift=rng.uniform(.35, .9),
                                       k=rng.uniform(.2, .5), kind='scud'))
     return out
 
@@ -459,23 +459,27 @@ def cumulus_spheres(rng, c):
             a, b = disk(R * .8 * sx, R * .5)
             r = R * rng.uniform(.3, .55)
             put(a, b, base + H * rng.uniform(.2, .6), r)
-        return out
+        return [(*o[:4], base - 1.) for o in out]  # 碎雲沒有平的雲底
+    # 小積雲壓扁、拉長，才不會像一顆顆圓圓的圖示。只改尺寸不改球數，亂數序列與構圖不變
+    small = smoothstep(1.3, .4, R)
+    H *= 1 - .35 * small
+    w = sx * (1 + .8 * small)
     for _ in range(3 + int(R * 2 * sx)):
-        a, b = disk(R * .7 * sx, R * .55)
+        a, b = disk(R * .7 * w, R * .55)
         r = R * rng.uniform(.3, .5)
         put(a, b, base + r * rng.uniform(-.15, .3), r)
-    ta, tb = rng.uniform(-.4, .4) * R * sx, rng.uniform(-.25, .25) * R
+    ta, tb = rng.uniform(-.4, .4) * R * w, rng.uniform(-.25, .25) * R
     body = []
     for _ in range(3 + int(R * 3 * np.sqrt(sx))):
-        rel = rng.random() ** .7
-        spread = R * .62 * (1 - rel) ** .8 + R * .06  # 越往上越往塔收，輪廓才是圓頂
-        a, b = disk(spread * sx * (1 - .4 * rel), spread)
+        rel = rng.random() ** .85
+        spread = R * .62 * (1 - rel) ** 1.1 + R * .06  # 越往上越往塔收，輪廓才是圓頂
+        a, b = disk(spread * w * (1 - .4 * rel), spread)
         r = R * rng.uniform(.3, .45) * (1 - .3 * rel)
         body.append((ta * rel + a, tb * rel + b, base + rel * (H - r) + r * .3, r))
     for rel in (.15, .4, .65):
         put(ta * rel, tb * rel, base + rel * H * .9, R * .5 * (1 - .45 * rel))
     for side in (-1, 1):
-        put(side * R * .45 * (sx - 1), 0, base + H * .25, R * .45)
+        put(side * R * .45 * (w - 1), 0, base + H * .25, R * .45)
     for a, b, z, r in body:
         put(a, b, z, r)
         n = rng.normal(size=3)
@@ -640,7 +644,7 @@ def clouds(width=3600):
             p = d[idx] * t[idx, None]
             empty = map_coordinates(f['empty'], [(p[:, 1] - f['ya']) / h, (p[:, 0] + f['xm']) / h],
                                     order=1, mode='nearest')
-            fine = np.clip(.0016 * t[idx], .01, .45)
+            fine = np.clip(.0008 * t[idx], .006, .45)  # 步長太粗，雲身會有一粒粒的深色雜點
             # 雜訊與軟邊會把雲面往外推，留餘量，雲邊才不會被切成直線
             inside = empty <= 1.5 * h + .4
             step = np.where(inside, fine, np.maximum((empty - h - .4) / dxy[idx], fine))
@@ -696,7 +700,7 @@ def clouds(width=3600):
         color = 1 - np.exp(-light / safe[:, None] * 1.9)
         # 大氣透視：顏色往同一方向的天空色靠，最遠的只剩跟 .sky 下緣同色的淡淡形狀；
         # 不透明度不變，前面的雲才不會透出後面的雲
-        fog = (1 - np.exp(-(dist / safe / 170) ** 1.5))[:, None]
+        fog = (1 - np.exp(-(dist / safe / 200) ** 1.5))[:, None]
         color = color * (1 - fog) + horizon * fog
         # 預乘透明度再模糊，邊緣才不會混進透明像素的黑色
         pre = np.concatenate([np.clip(color, 0, 1) * alpha[:, None], alpha[:, None]], 1).reshape(height, width, 4)
