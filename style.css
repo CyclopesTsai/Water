@@ -10,6 +10,53 @@
   @media (min-aspect-ratio: 241/100) { :root { --f: url(#sea360p); --iv: url(textures/biasp360.png); --ia: url(textures/ovap360.png); --ib: url(textures/ovbp360.png); --iw: url(textures/gainp360.png); } }
   @media (max-aspect-ratio: 1/1) { :root { --f: url(#sea100p); --iv: url(textures/biasp100.png); --ia: url(textures/ovap100.png); --ib: url(textures/ovbp100.png); --iw: url(textures/gainp100.png); } }
 }
+/* --c: screen pixels per cqh, by tiers: the cloud planes are laid out no finer than the cloud texture */
+:root { --c: 5; }
+@media (min-height: 500px) { :root { --c: 5; } }
+@media (min-height: 650px) { :root { --c: 6.5; } }
+@media (min-height: 800px) { :root { --c: 8; } }
+@media (min-height: 1000px) { :root { --c: 10; } }
+@media (min-height: 1250px) { :root { --c: 12.5; } }
+@media (min-height: 1600px) { :root { --c: 16; } }
+@media (min-height: 2000px) { :root { --c: 20; } }
+@media (min-resolution: 1.5x) {
+@media (min-height: 500px) { :root { --c: 7.5; } }
+@media (min-height: 650px) { :root { --c: 9.75; } }
+@media (min-height: 800px) { :root { --c: 12; } }
+@media (min-height: 1000px) { :root { --c: 15; } }
+@media (min-height: 1250px) { :root { --c: 18.75; } }
+@media (min-height: 1600px) { :root { --c: 24; } }
+@media (min-height: 2000px) { :root { --c: 30; } }
+}
+@media (min-resolution: 2x) {
+@media (min-height: 500px) { :root { --c: 10; } }
+@media (min-height: 650px) { :root { --c: 13; } }
+@media (min-height: 800px) { :root { --c: 16; } }
+@media (min-height: 1000px) { :root { --c: 20; } }
+@media (min-height: 1250px) { :root { --c: 25; } }
+@media (min-height: 1600px) { :root { --c: 32; } }
+@media (min-height: 2000px) { :root { --c: 40; } }
+}
+@media (min-resolution: 3x) {
+@media (min-height: 500px) { :root { --c: 15; } }
+@media (min-height: 650px) { :root { --c: 19.5; } }
+@media (min-height: 800px) { :root { --c: 24; } }
+@media (min-height: 1000px) { :root { --c: 30; } }
+@media (min-height: 1250px) { :root { --c: 37.5; } }
+@media (min-height: 1600px) { :root { --c: 48; } }
+@media (min-height: 2000px) { :root { --c: 60; } }
+}
+/* the sky's filter and lookup images */
+:root { --jf: url(#sky); --ja: url(textures/ca180.png); --jb: url(textures/cb180.png); --jg: url(textures/cg180.png); }
+@media (min-aspect-ratio: 181/100) { :root { --ja: url(textures/ca240.png); --jb: url(textures/cb240.png); --jg: url(textures/cg240.png); } }
+@media (min-aspect-ratio: 241/100) { :root { --ja: url(textures/ca360.png); --jb: url(textures/cb360.png); --jg: url(textures/cg360.png); } }
+@media (max-aspect-ratio: 1/1) { :root { --ja: url(textures/ca100.png); --jb: url(textures/cb100.png); --jg: url(textures/cg100.png); } }
+@media (color-gamut: p3) {
+  :root { --jf: url(#skyp); --ja: url(textures/cap180.png); }
+  @media (min-aspect-ratio: 181/100) { :root { --ja: url(textures/cap240.png); } }
+  @media (min-aspect-ratio: 241/100) { :root { --ja: url(textures/cap360.png); } }
+  @media (max-aspect-ratio: 1/1) { :root { --ja: url(textures/cap100.png); } }
+}
 /* --r lays the wave planes out coarser on tall windows, and --s (see .stage) computes the sea below the screen's
    resolution on dense ones: together they keep the tile memory of the planes under Chromium's 512 MB budget, past
    which layers stop being drawn. The tiers are measured, not derived. */
@@ -19,22 +66,35 @@
   :root { --s: 1.5; }
   @media (min-height: 1000px) { :root { --r: 1.25; } }
   @media (min-height: 1200px) { :root { --r: 1.5; } }
-  @media (min-height: 1300px) { :root { --r: 2; } }
+  @media (min-height: 1300px) { :root { --r: 2; --s: 1.75; } }
   @media (min-height: 1700px) { :root { --r: 2.6; } }
 }
 @media (min-resolution: 2.5x) { :root { --s: 2.25; } }
 /* no painted page background (it would take a screen of tile memory): the dark colour scheme gives a dark backdrop */
 :root { color-scheme: dark; }
 html, body { height: 100%; overflow: hidden; }
-.sky, .lip { position: absolute; left: 50%; top: -8.0vh; width: 440vh; height: 50vh; margin-left: calc(-220vh + var(--dx) * 1vh);
-  will-change: transform; animation: drift 700s ease-in-out infinite alternate;
-  background: url(textures/sky.webp) 0 0 / 100% 100%; }
 /* The filter runs once per pixel of the sea, so on dense screens the sea is laid out --s times smaller and scaled
    back up: lengths inside .stage are in cqh (1% of its height). A perspective with a minute tilt in a preserve-3d context makes
    Chromium keep the filtered surface at the layout resolution instead of re-rendering it at the scaled-up size
    (the tilt moves nothing by more than a hundredth of a pixel). */
 .stage { position: absolute; left: 0; top: 0; width: calc(100vw / var(--s)); height: calc(100vh / var(--s)); container-type: size;
   transform-origin: 0 0; transform-style: preserve-3d; transform: perspective(100000px) rotateX(.01deg) scale(var(--s)); }
+/* .sk is what the sky's filter reads: the cloud buffer on top (optical depth, drawn by the ceiling planes; the
+   only part the filter outputs), and below it the slant gain, the cloud light and the clear sky */
+.sk { position: absolute; left: 50%; width: var(--w); margin-left: calc(var(--w) / -2); top: 0; height: 164.0cqh; filter: var(--jf); }
+.cb { position: absolute; left: 0; top: 0; width: 100%; height: 41.0cqh; overflow: hidden;
+  background: #000; perspective: 160.0cqh; perspective-origin: calc(50% + var(--dx) * 1cqh) 40.0cqh; }
+.cg, .ca, .cc { position: absolute; left: 0; width: 100%; height: 41.0cqh; background: 0 0 / 100% 100% no-repeat; }
+.cg { top: 41.0cqh; background-image: var(--jg); }
+.ca { top: 82.0cqh; background-image: var(--ja); }
+.cc { top: 123.0cqh; background-image: var(--jb); }
+.cp { position: absolute; left: calc(50% + var(--dx) * 1cqh); top: 0; transform-origin: 50% 0; }
+.cw { position: absolute; left: 0; right: 0; bottom: 0; overflow: hidden; }
+.cx, .cy { position: absolute; display: block; will-change: transform; }
+.cx { inset: 0 calc(-1 * var(--t)) 0 0; }
+.cy { inset: calc(-1 * var(--t)) 0 0 0; }
+@keyframes cmx { to { transform: translate3d(calc(-1 * var(--t)), 0, 0); } }
+@keyframes cmy { to { transform: translate3d(0, var(--t), 0); } }
 /* .sea is what the filter reads: the wave buffer on top (the only part the filter outputs, and the only part on
    screen), and below it the four lookup images and the noise the filter combines it with */
 .sea { position: absolute; left: 50%; width: var(--w); margin-left: calc(var(--w) / -2); top: 40.0cqh; height: 360.0cqh; filter: var(--f); }
@@ -53,19 +113,19 @@ html, body { height: 100%; overflow: hidden; }
 @keyframes nz { to { transform: translate3d(-16.0cqh, 0, 0); } }
 body.raw .sea { filter: none; }
 /* the last few pixels of sea melt into the sky, as through a real lens */
-.lip { top: 40.0vh; height: .3vh; background-position: 0 -48vh; background-size: 440vh 50vh;
+.lip { position: absolute; left: 50%; top: 40.0vh; width: 440vh; height: .3vh; margin-left: calc(-220vh + var(--dx) * 1vh);
+  background: url(textures/skylip.webp) 0 -2vh / 440vh 4vh;
   -webkit-mask-image: linear-gradient(#000a, #0000); mask-image: linear-gradient(#000a, #0000); }
 /* film grain and the veiling glare of a sun just outside the frame, over sky and sea alike */
 .lens { position: absolute; inset: 0; pointer-events: none;
   background: url(textures/grain.png) 0 0 / 256px 256px,
     radial-gradient(circle at calc(50% + var(--dx) * 1vh + -31.1vh) -9.8vh, #fff1d81f, #fff1d80d 55vh, #fff1d800 120vh); }
 @media (min-resolution: 1.5x) { .lens { background-size: 128px 128px, auto; } }
-@keyframes drift { from { transform: translateX(-2vh); } to { transform: translateX(2vh); } }
 .p, .f { position: absolute; left: calc(50% + var(--dx) * 1cqh); top: 0; transform-origin: 50% 0; }
 .lx, .ly { position: absolute; display: block; will-change: transform; }
 /* a plane reaches much further than its waves do (see wave_plane in tools/build.py): the texture is painted on the
    near part only, and the empty rest of the layer costs no memory */
 .ly::before { content: ""; position: absolute; left: 0; right: 0; bottom: 0; height: var(--h); background: var(--i) 0 100% / var(--b); }
-@media (prefers-reduced-motion: reduce) { .lx, .ly, .sky, .lip, .fn::before, .fn::after { animation-play-state: paused; } }
+@media (prefers-reduced-motion: reduce) { .lx, .ly, .cx, .cy, .fn::before, .fn::after { animation-play-state: paused; } }
 @keyframes mx { to { transform: translate3d(var(--t), 0, 0); } }
 @keyframes my { to { transform: translate3d(0, var(--t), 0); } }

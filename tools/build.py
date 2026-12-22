@@ -282,23 +282,140 @@ def bias_images():
     save_crops('gainp', dith(from_p3(enc(np.stack([gr / M_P3[0, 0], ga / M_P3[1, 1], ga / M_P3[1, 1]], -1)))))
 
 
-def sky_image():
-    """the visible sky: cumulus OVER cirrus OVER clear air, composited in linear light, then tone-mapped."""
-    S = SKY
-    v = np.load(S / 'view_clear.npy')                             # x -220..220, y 48..-2 vh
-    for name in ('view_clouds_far', 'view_clouds_near'):
-        if name not in OPT.get('noclouds', ['view_clouds_near']) and (S / f'{name}.npy').exists():
-            c = np.load(S / f'{name}.npy')
-            v = c[..., :3] * c[..., 3:] + (1 - c[..., 3:]) * v
+def lip_image():
+    """the clear sky right at the horizon, for the strip that melts the last pixels of sea into it."""
+    v = np.load(SKY / 'view_clear.npy')                           # x -220..220, y 48..-2 vh
     ppv = v.shape[1] / 440
-    X, Y = np.meshgrid((np.arange(v.shape[1]) + .5) / ppv - 220, -(48 - (np.arange(v.shape[0]) + .5) / ppv))
-    img = tonemap(v * vignette(X, Y)[..., None])
-    # veiling glare where the glitter path meets the horizon
+    v = v[int(round(46 * ppv)):]                                  # y 2..-2
+    X, Y = np.meshgrid((np.arange(v.shape[1]) + .5) / ppv - 220, -(2 - (np.arange(v.shape[0]) + .5) / ppv))
+    img = np.clip(tonemap(v * vignette(X, Y)[..., None]) + glare(X, Y), 0, 1)
+    Image.fromarray(np.clip(img * 255 + .5, 0, 255).astype(np.uint8)).save(TEX / 'skylip.webp', quality=95, method=6)
+
+
+def glare(X, Y):
+    """veiling glare where the glitter path meets the horizon (display units; Y = vh below the horizon)."""
     xs = F * math.tan(SUN_AZ)
-    img = np.clip(img + OPT.get('glare', .07) * (np.exp(-((X - xs) / 24) ** 2 / 2 - (np.clip(-Y, 0, None) / 6) ** 2 / 2))[..., None] * np.array([1., .93, .8]), 0, 1)
-    rng = np.random.default_rng(8)
-    img = img * 255 + rng.normal(size=img.shape[:2])[..., None] * OPT.get('skygrain', 0.)
-    Image.fromarray(np.clip(img + .5, 0, 255).astype(np.uint8)).save(TEX / 'sky.webp', quality=OPT.get('skyq', 95), method=6)
+    return OPT.get('glare', .07) * (np.exp(-((X - xs) / 24) ** 2 / 2 - (np.clip(-Y, 0, None) / 6) ** 2 / 2))[..., None] * np.array([1., .93, .8])
+
+
+# ---------------------------------------------------------------- the moving cloud
+# The cirrus is a sheet of optical depth 9.5 km up (tools/clouds.py). Ceiling planes carry one repeating tile of it
+# across the sky, so perspective gives the motion: fast overhead, slow and squashed toward the horizon. A filter
+# turns the optical depth into light with tables that depend on where in the sky the pixel is, so a cloud
+# brightens as it nears the sun and thickens toward the horizon.
+CLJ = json.load(open(ROOT / 'build' / 'clouds' / 'clouds.json'))
+SKY_BELOW = 1.                    # the sky reaches this far under the sea (cqh)
+SKH = HORIZON + SKY_BELOW         # height of the sky strip
+SPARTS = 4                        # the cloud buffer and three lookup images, stacked
+GK = 2.4                          # largest gain from vertical to slant optical depth
+WIND = OPT.get('wind', 55.)       # speed of the cloud sheet, m/s (a jet stream)
+# the sheet moves toward this azimuth: 15 degrees off the direction its streaks trail in, so they do not just slide along themselves
+DRIFT = OPT.get('drift', CLJ['drift_az'] - 15.)
+START = OPT.get('start', 0.)      # the page opens this many seconds into the drift: picks the opening sky
+TILT = OPT.get('cloudtilt', 1.)   # the ceiling dips this many degrees toward the horizon: stands in for the Earth's curve
+# the ceiling planes: far edge (km), squash along the view, image, its texels across the tile
+SLABS = OPT.get('slabs', [(473., 8, 'cloudf.webp', 4096), (236., 6, 'cloudf.webp', 4096), (120., 2, 'cloud.webp', 4096), (62., 1, 'cloud.webp', 4096)])
+SLAB_NEAR, SLAB_LAP = 31., .05
+
+
+def cloud_fit():
+    """E(x, y, t) ~ b(x, y) + a(x, y) * A(t): t = slant optical depth (table index ~ sqrt), b the clear sky.
+    Writes the images (b, a and the vertical-to-slant gain) and returns the tables and the scale of a."""
+    d = np.load(ROOT / 'build' / 'clouds' / 'light.npz')
+    ry = np.flatnonzero((d['ys'] < HORIZON) & (d['ys'] > -SKY_BELOW))
+    rx = np.flatnonzero(np.abs(d['xs']) < WS / 2)
+    L, mu, taus = d['L'][ry][:, rx], d['mu'][ry][:, rx], d['taus']
+    X, Y = np.meshgrid(d['xs'][rx], -d['ys'][ry])
+    E = np.clip(tonemap(L * vignette(X, Y)[..., None, None]) + glare(X, Y)[:, :, None, :], 0, 1)
+    nk = len(taus)
+    w = np.exp(-taus / 1.2) + .05
+    out = {}
+    for gm in ('', 'p'):
+        Eg = to_p3(E) if gm else E
+        b = Eg[:, :, 0]
+        D = (Eg - b[:, :, None]).reshape(-1, nk, 3)
+        A = np.zeros((nk, 3)); a = np.zeros((D.shape[0], 3))
+        for c in range(3):
+            beta = np.abs(np.linalg.svd(D[::7, :, c] * np.sqrt(w), full_matrices=False)[2][0]) / np.sqrt(w)
+            for _ in range(6):
+                al = np.clip((D[:, :, c] * w * beta).sum(1) / (w * beta * beta).sum(), 0, None)
+                beta = np.clip((D[:, :, c] * al[:, None]).sum(0) / (al * al).sum(), 0, None)
+            A[:, c], a[:, c] = beta / beta.max(), al * beta.max()
+        err = (a[:, None, :] * A[None] - D) * 255
+        ak = float(a.max())
+        print(f'cloud fit{gm}: rms error {np.sqrt((err ** 2 * w[None, :, None]).sum(1) / w.sum()).mean():.2f} levels; a up to {ak:.3f}')
+        q = lambda v: np.clip(v * 255 + .5, 0, 255).astype(np.uint8)
+        img = (a / ak).reshape(*b.shape)
+        if gm:
+            save_crops('cap', q(from_p3(img)))
+        else:
+            save_crops('ca', q(img))
+            save_crops('cb', q(b))
+            g = np.sqrt(CLJ['tau_max'] / (CLJ['taus_max'] * mu)) / GK
+            print(f'cloud gain {g.min() * GK:.2f}..{g.max() * GK:.2f}')
+            save_crops('cg', q(np.repeat(g[..., None], 3, -1)))
+        out[gm] = (np.stack([np.interp(np.arange(256) / 255 * (nk - 1), np.arange(nk), A[:, c]) for c in range(3)], 1), ak)
+    return out
+
+
+def sky_filter_svg():
+    fit_ = cloud_fit()
+    sub = f'x="0" y="0" width="1" height="{1 / SPARTS}"'
+    off = lambda k, res: f'<feOffset in="SourceGraphic" dy="{-k / SPARTS}" {sub} result="{res}"/>'
+    out = []
+    for gm in ('', 'p'):
+        A, ak = fit_[gm]
+        out += [f'<filter id="sky{gm}" x="0" y="0" width="1" height="1" primitiveUnits="objectBoundingBox" color-interpolation-filters="sRGB">\n  ' + '\n  '.join([
+            off(1, 'G'),
+            f'<feComposite in="SourceGraphic" in2="G" operator="arithmetic" k1="{GK}" {sub} result="VS"/>',
+            f'<feComponentTransfer in="VS" {sub} result="R"><feFuncR type="table" tableValues="{tv(A[:, 0])}"/><feFuncG type="table" tableValues="{tv(A[:, 1])}"/><feFuncB type="table" tableValues="{tv(A[:, 2])}"/></feComponentTransfer>',
+            off(2, 'OA'), off(3, 'OB'),
+            f'<feComposite in="R" in2="OA" operator="arithmetic" k1="{ak:.4f}" {sub} result="RA"/>',
+            f'<feComposite in="RA" in2="OB" operator="arithmetic" k2="1" k3="1" {sub} result="RB"/>',
+            # the surface is cut at the window's edge on a fraction of a pixel when the stage is scaled: that column arrives
+            # partly transparent, and without this it leaves the filter darkened
+            f'<feComponentTransfer in="RB" {sub}><feFuncA type="linear" slope="0" intercept="1"/></feComponentTransfer>']) + '\n</filter>']
+    return '\n'.join(out)
+
+
+def cloud_planes():
+    """The ceiling planes, far to near; all show the same field, a nearer one on top of the near end of the one behind.
+    One layout pixel of a plane is the larger of a texel of the tile and a screen pixel at the plane's far
+    edge (--c: screen pixels per cqh, by tiers), and far planes are squashed along the view, where a screen
+    pixel covers many times more cloud than across it. Like the wave planes, every plane starts so far away
+    that it is on screen at about one layout pixel per pixel there, which keeps Chromium's raster scale at
+    one, and is painted only where it is needed."""
+    P, H0, tg, cg = CLJ['tile_km'], CLJ['alt_km'] - CAM_M / 1000, math.tan(math.radians(TILT)), math.cos(math.radians(TILT))
+    az = math.radians(DRIFT)
+    vx, vy = WIND * math.sin(az), WIND * math.cos(az)             # m/s to the right, and away from the camera
+    tx, ty = P * 1000 / abs(vx), P * 1000 / abs(vy)
+    n = lambda v: f'{v:.5g}'
+    html = ''
+    for i, (zf, ky, img, texels) in enumerate(SLABS):
+        zn = SLABS[i + 1][0] * (1 - SLAB_LAP) if i + 1 < len(SLABS) else SLAB_NEAR
+        g0 = zf / (F * 1.02)                                      # km per cqh of layout at --s: 1 and --q: 1
+        L = lambda v, ws=False: f'calc({n(v)}cqh*var(--s)/var(--q){"*var(--ws)" if ws else ""})'
+        w = 2 * (WP / 2 + 20) / F * zf * 1.03 / g0
+        hp = (zf - zn) / cg / g0 / ky                             # the painted part
+        t = P / g0
+        print(f'cloud plane {zn:4.0f}..{zf:4.0f} km: {w:6.1f} x {hp:6.1f} cqh, tile {t:6.1f} cqh, a texel is a layout pixel from {texels * g0 / P:.1f} px per cqh up')
+        html += (f'<div class="cp" style="--q:max(var(--s),calc(var(--c)*{n(P / texels / g0)}));width:{L(w, True)};margin-left:{L(-w / 2, True)};'
+                 f'height:calc({n(zf / cg / g0 / ky)}cqh*var(--s) - {n(zn / cg / g0 / ky)}cqh*var(--s)/var(--q));'
+                 f'transform:translate3d(0,calc({n(HORIZON - H0)}cqh + {n(zf * tg)}cqh*var(--q)),calc({F}cqh - {n(zf)}cqh*var(--q))) rotateX({90 + TILT}deg) '
+                 f'scale(calc({n(g0)}*var(--q)/var(--s)),calc({n(g0 * ky)}*var(--q)/var(--s)))">'
+                 f'<div class="cw" style="height:{L(hp)}"><i class="cx" style="--t:{L(t)};animation:cmx {tx:.1f}s linear {-START:.0f}s infinite{" reverse" if vx > 0 else ""}">'
+                 f'<i class="cy" style="--t:{L(t / ky)};animation:cmy {ty:.1f}s linear {-START:.0f}s infinite{" reverse" if vy > 0 else ""};'
+                 f'background:url(textures/{img}) 50% {L((zf / cg) % P / g0 / ky)} / {L(t)} {L(t / ky)}"></i></i></div></div>\n')
+    return html
+
+
+def cloud_tiers():
+    """--c: screen pixels per cqh, rounded down to a tier."""
+    out = ''
+    for dpr in (1, 1.5, 2, 3):
+        rows = ''.join(f'@media (min-height: {h}px) {{ :root {{ --c: {h * dpr / 100:g}; }} }}\n' for h in (0, 500, 650, 800, 1000, 1250, 1600, 2000) if h * dpr >= 500)
+        out += rows if dpr == 1 else f'@media (min-resolution: {dpr}x) {{\n{rows}}}\n'
+    return out
 
 
 NZW, NZH, NZT = 192, 720, 16.     # one noise tile: texels across, rows down the sea, width in cqh
@@ -431,6 +548,19 @@ def build():
   @media (min-aspect-ratio: 241/100) {{ :root {{ --f: url(#sea360p); --iv: url(textures/biasp360.png); --ia: url(textures/ovap360.png); --ib: url(textures/ovbp360.png); --iw: url(textures/gainp360.png); }} }}
   @media (max-aspect-ratio: 1/1) {{ :root {{ --f: url(#sea100p); --iv: url(textures/biasp100.png); --ia: url(textures/ovap100.png); --ib: url(textures/ovbp100.png); --iw: url(textures/gainp100.png); }} }}
 }}
+/* --c: screen pixels per cqh, by tiers: the cloud planes are laid out no finer than the cloud texture */
+:root {{ --c: 5; }}
+{cloud_tiers()}/* the sky's filter and lookup images */
+:root {{ --jf: url(#sky); --ja: url(textures/ca180.png); --jb: url(textures/cb180.png); --jg: url(textures/cg180.png); }}
+@media (min-aspect-ratio: 181/100) {{ :root {{ --ja: url(textures/ca240.png); --jb: url(textures/cb240.png); --jg: url(textures/cg240.png); }} }}
+@media (min-aspect-ratio: 241/100) {{ :root {{ --ja: url(textures/ca360.png); --jb: url(textures/cb360.png); --jg: url(textures/cg360.png); }} }}
+@media (max-aspect-ratio: 1/1) {{ :root {{ --ja: url(textures/ca100.png); --jb: url(textures/cb100.png); --jg: url(textures/cg100.png); }} }}
+@media (color-gamut: p3) {{
+  :root {{ --jf: url(#skyp); --ja: url(textures/cap180.png); }}
+  @media (min-aspect-ratio: 181/100) {{ :root {{ --ja: url(textures/cap240.png); }} }}
+  @media (min-aspect-ratio: 241/100) {{ :root {{ --ja: url(textures/cap360.png); }} }}
+  @media (max-aspect-ratio: 1/1) {{ :root {{ --ja: url(textures/cap100.png); }} }}
+}}
 /* --r lays the wave planes out coarser on tall windows, and --s (see .stage) computes the sea below the screen's
    resolution on dense ones: together they keep the tile memory of the planes under Chromium's 512 MB budget, past
    which layers stop being drawn. The tiers are measured, not derived. */
@@ -440,22 +570,35 @@ def build():
   :root {{ --s: 1.5; }}
   @media (min-height: 1000px) {{ :root {{ --r: 1.25; }} }}
   @media (min-height: 1200px) {{ :root {{ --r: 1.5; }} }}
-  @media (min-height: 1300px) {{ :root {{ --r: 2; }} }}
+  @media (min-height: 1300px) {{ :root {{ --r: 2; --s: 1.75; }} }}
   @media (min-height: 1700px) {{ :root {{ --r: 2.6; }} }}
 }}
 @media (min-resolution: 2.5x) {{ :root {{ --s: 2.25; }} }}
 /* no painted page background (it would take a screen of tile memory): the dark colour scheme gives a dark backdrop */
 :root {{ color-scheme: dark; }}
 html, body {{ height: 100%; overflow: hidden; }}
-.sky, .lip {{ position: absolute; left: 50%; top: {HORIZON - 48}vh; width: 440vh; height: 50vh; margin-left: calc(-220vh + var(--dx) * 1vh);
-  will-change: transform; animation: drift 700s ease-in-out infinite alternate;
-  background: url(textures/sky.webp) 0 0 / 100% 100%; }}
 /* The filter runs once per pixel of the sea, so on dense screens the sea is laid out --s times smaller and scaled
    back up: lengths inside .stage are in cqh (1% of its height). A perspective with a minute tilt in a preserve-3d context makes
    Chromium keep the filtered surface at the layout resolution instead of re-rendering it at the scaled-up size
    (the tilt moves nothing by more than a hundredth of a pixel). */
 .stage {{ position: absolute; left: 0; top: 0; width: calc(100vw / var(--s)); height: calc(100vh / var(--s)); container-type: size;
   transform-origin: 0 0; transform-style: preserve-3d; transform: perspective(100000px) rotateX(.01deg) scale(var(--s)); }}
+/* .sk is what the sky's filter reads: the cloud buffer on top (optical depth, drawn by the ceiling planes; the
+   only part the filter outputs), and below it the slant gain, the cloud light and the clear sky */
+.sk {{ position: absolute; left: 50%; width: var(--w); margin-left: calc(var(--w) / -2); top: 0; height: {SKH * SPARTS}cqh; filter: var(--jf); }}
+.cb {{ position: absolute; left: 0; top: 0; width: 100%; height: {SKH}cqh; overflow: hidden;
+  background: #000; perspective: {F}cqh; perspective-origin: calc(50% + var(--dx) * 1cqh) {HORIZON}cqh; }}
+.cg, .ca, .cc {{ position: absolute; left: 0; width: 100%; height: {SKH}cqh; background: 0 0 / 100% 100% no-repeat; }}
+.cg {{ top: {SKH}cqh; background-image: var(--jg); }}
+.ca {{ top: {2 * SKH}cqh; background-image: var(--ja); }}
+.cc {{ top: {3 * SKH}cqh; background-image: var(--jb); }}
+.cp {{ position: absolute; left: calc(50% + var(--dx) * 1cqh); top: 0; transform-origin: 50% 0; }}
+.cw {{ position: absolute; left: 0; right: 0; bottom: 0; overflow: hidden; }}
+.cx, .cy {{ position: absolute; display: block; will-change: transform; }}
+.cx {{ inset: 0 calc(-1 * var(--t)) 0 0; }}
+.cy {{ inset: calc(-1 * var(--t)) 0 0 0; }}
+@keyframes cmx {{ to {{ transform: translate3d(calc(-1 * var(--t)), 0, 0); }} }}
+@keyframes cmy {{ to {{ transform: translate3d(0, var(--t), 0); }} }}
 /* .sea is what the filter reads: the wave buffer on top (the only part the filter outputs, and the only part on
    screen), and below it the four lookup images and the noise the filter combines it with */
 .sea {{ position: absolute; left: 50%; width: var(--w); margin-left: calc(var(--w) / -2); top: {HORIZON}cqh; height: {SEA * PARTS}cqh; filter: var(--f); }}
@@ -474,20 +617,20 @@ html, body {{ height: 100%; overflow: hidden; }}
 @keyframes nz {{ to {{ transform: translate3d(-{NZT}cqh, 0, 0); }} }}
 body.raw .sea {{ filter: none; }}
 /* the last few pixels of sea melt into the sky, as through a real lens */
-.lip {{ top: {HORIZON}vh; height: .3vh; background-position: 0 -48vh; background-size: 440vh 50vh;
+.lip {{ position: absolute; left: 50%; top: {HORIZON}vh; width: 440vh; height: .3vh; margin-left: calc(-220vh + var(--dx) * 1vh);
+  background: url(textures/skylip.webp) 0 -2vh / 440vh 4vh;
   -webkit-mask-image: linear-gradient(#000a, #0000); mask-image: linear-gradient(#000a, #0000); }}
 /* film grain and the veiling glare of a sun just outside the frame, over sky and sea alike */
 .lens {{ position: absolute; inset: 0; pointer-events: none;
   background: url(textures/grain.png) 0 0 / 256px 256px,
     radial-gradient(circle at calc(50% + var(--dx) * 1vh + {F * math.tan(SUN_AZ):.1f}vh) {HORIZON - F * math.tan(SUN_EL) / math.cos(SUN_AZ):.1f}vh, #fff1d81f, #fff1d80d 55vh, #fff1d800 120vh); }}
 @media (min-resolution: 1.5x) {{ .lens {{ background-size: 128px 128px, auto; }} }}
-@keyframes drift {{ from {{ transform: translateX(-2vh); }} to {{ transform: translateX(2vh); }} }}
 .p, .f {{ position: absolute; left: calc(50% + var(--dx) * 1cqh); top: 0; transform-origin: 50% 0; }}
 .lx, .ly {{ position: absolute; display: block; will-change: transform; }}
 /* a plane reaches much further than its waves do (see wave_plane in tools/build.py): the texture is painted on the
    near part only, and the empty rest of the layer costs no memory */
 .ly::before {{ content: ""; position: absolute; left: 0; right: 0; bottom: 0; height: var(--h); background: var(--i) 0 100% / var(--b); }}
-@media (prefers-reduced-motion: reduce) {{ .lx, .ly, .sky, .lip, .fn::before, .fn::after {{ animation-play-state: paused; }} }}
+@media (prefers-reduced-motion: reduce) {{ .lx, .ly, .cx, .cy, .fn::before, .fn::after {{ animation-play-state: paused; }} }}
 @keyframes mx {{ to {{ transform: translate3d(var(--t), 0, 0); }} }}
 @keyframes my {{ to {{ transform: translate3d(0, var(--t), 0); }} }}
 '''
@@ -533,7 +676,7 @@ body.raw .sea {{ filter: none; }}
     return css, html
 
 
-sky_image()
+lip_image()
 noise_image()
 grain_image()
 css, html = build()
@@ -551,13 +694,13 @@ css, html = build()
 </head>
 <body>
 <main role="img" aria-label="逆光的海面：低角度的太陽在畫面外的左上方，卷雲散在天空，海面上有一道通往海平線的波光">
-<div class="sky"></div>
-<div class="stage"><div class="sea"><div class="buf">
+<div class="stage"><div class="sk"><div class="cb">
+{cloud_planes()}</div><div class="cg"></div><div class="ca"></div><div class="cc"></div></div><div class="sea"><div class="buf">
 {html}</div><div class="fv"></div><div class="fa"></div><div class="fb"></div><div class="fw"></div><div class="fn"></div></div></div>
 <div class="lip"></div>
 <div class="lens"></div>
 </main>
-{filter_svg()}
+{filter_svg().replace('</svg>', sky_filter_svg() + chr(10) + '</svg>')}
 </body>
 </html>
 ''')
