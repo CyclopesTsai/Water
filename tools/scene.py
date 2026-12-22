@@ -1,0 +1,48 @@
+"""Scene constants shared by the bakers and the page builder (lengths in vh unless noted)."""
+import math
+
+F = 160.0                 # focal length
+HORIZON = 40.0            # horizon line, from the top of the viewport
+OVER = 0.0                # overscan below the bottom edge
+SEA = 100 - HORIZON + OVER
+CAM_M = 8.0               # camera height in metres
+M = 5.0                   # vh per metre in the CSS 3D world
+H = CAM_M * M
+SUN_AZ = math.radians(-11)
+SUN_EL = math.radians(17)
+G = 9.81
+
+NX, NY = 512, 256         # wave texture size (texels are twice as long along the view axis)
+STD = 0.26                # stored std of the slope vector of every wave texture, before soft clipping
+SOFT = 0.49               # slopes are soft-clipped (tanh) to +-SOFT around mid-gray
+
+# Wave trains. Each band (factor ~3.2 in wavelength) has one or two textures with slightly different
+# headings so the pattern evolves instead of sliding. Lengths in metres, heading in degrees (0 = toward
+# the camera, + = to the right), sigma = rms slope of one texture, chop = crest sharpening,
+# fade = (start, end) distance over which the band is removed (None = kept to the horizon).
+def _band(key, lmin, lmax, sigma, heads, spread, chop, fade, patch=0.):
+    return [dict(name=f'{key}{i + 1}', band=key, tile=round(64 * lmin * (1 if i == 0 else .83), 2), lmin=lmin, lmax=lmax,
+                 heading=h, spread=spread, sigma=sigma, chop=chop, fade=fade, patch=patch) for i, h in enumerate(heads)]
+
+# patch = how unevenly the ripples of a band are spread (gusts, bunching on longer waves)
+LAYERS = (
+    _band('a', .05, .16, .085, (22,), 1.2, .10, (24, 40), .8) +
+    _band('b', .15, .50, .055, (-10, 18), 1.5, .20, (46, 82), .6) +
+    _band('c', .45, 1.5, .065, (14, -16), 2, .34, (78, 155), .3) +
+    _band('d', 1.4, 4.5, .052, (-8, 16), 1.6, .38, (109, 260)) +
+    _band('e', 4.2, 14., .045, (10, -14), 1.6, .32, (189, 450)) +
+    _band('f', 13., 45., .034, (4, -18), 2, .26, (333, 800)) +
+    _band('g', 40., 140, .018, (-6,), 4, .15, (600, 1500)) +
+    _band('h', 120, 500, .011, (150,), 5, .0, None)
+)
+
+
+EXPOSURE = 1.1
+
+
+def tonemap(x):
+    """linear scene-referred -> display-encoded sRGB (ACES fit, same as the sky previews)."""
+    import numpy as np
+    x = np.clip(x, 0, None) * EXPOSURE
+    y = np.clip(x * (2.51 * x + .03) / (x * (2.43 * x + .59) + .14), 0, 1)
+    return np.where(y < .0031308, 12.92 * y, 1.055 * y ** (1 / 2.4) - .055)

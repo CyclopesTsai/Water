@@ -1,0 +1,510 @@
+"""Builds index.html and style.css, plus the lookup images of the water shader in textures/.
+
+    .venv/bin/python tools/sky.py       # sky radiance and the visible sky  -> build/sky/   (minutes)
+    .venv/bin/python tools/bake.py      # wave slope textures               -> textures/
+    .venv/bin/python tools/build.py     # page, filter and lookup images
+
+How the page works: every wave texture is one 3D plane on the water that carries slope *data*, not colour.
+The planes are averaged by an opacity chain; grey planes on the water remove the fine bands with distance.
+One SVG filter on the flattened sea then turns the summed slope field into water, per device pixel:
+reflection of the sky through a lookup table, body colour, and the sun's glitter.
+
+Buffer convention (after the opacity chain): R = .5 + ENC * cross slope, G = B = .5 + ENC * slope toward viewer."""
+import json
+import math
+import sys
+import numpy as np
+from PIL import Image
+from pathlib import Path
+from scipy.ndimage import zoom
+from scene import *
+import skymodel
+
+ROOT = Path(__file__).resolve().parent.parent
+TEX = ROOT / 'textures'
+SKY = ROOT / 'build' / 'sky'
+META = json.load(open(ROOT / 'build' / 'waves.json'))
+OPT = json.loads(sys.argv[1]) if len(sys.argv) > 1 else {}
+SUNJ = json.load(open(SKY / 'sun.json'))
+
+WS = 360.                         # widest layout (vh)
+VARIANTS = OPT.get('variants', [100, 180, 240, 360])   # widths of the sea element, picked by aspect ratio
+DX = {100: 20.}                   # portrait: shift the lens so the glitter path stays in the frame (vh)
+WP = 180.                         # width covered by the wave planes at --ws: 1 (vh)
+PPV = 3                           # filter image pixels per vh
+TW = 25.6 / OPT.get('res', 1.)    # local width of one texture tile (vh): 512 texels -> 256 CSS px at 1000 px tall
+AN = 2.2                          # planes are rasterised this much coarser along the view axis
+REF_F_PX = F * 10 * 2             # focal length in device px on the reference display (1000 px tall, dpr 2)
+D0 = F * H / SEA                  # distance (vh) at the bottom edge of the sea element
+KV = .6                           # gain of the bias image inside the filter
+GMAX, K2 = 2.6, .3                # largest glint gain; gain = K2 + K1 * image, so the 8 bits are spent where gains are small
+K1 = GMAX / .8225 - K2
+KW = 6.                           # gain of the glint-width image
+RHO = .1                          # radius of the glint lobe tables (buffer units)
+SIG_M = OPT.get('micro', .018)    # rms slope per axis of ripples shorter than the finest texture
+E_SUN = np.array(SUNJ['sun_irradiance_sea_level']) * OPT.get('sun', .75)   # direct sun irradiance, sky-radiance units
+WATER = np.array(OPT.get('water', [.004, .017, .028]))
+HAZE_M = OPT.get('haze', 18000.)  # aerial perspective e-folding distance (m)
+HORIZON_M = 3570 * math.sqrt(CAM_M)   # distance of the geometric horizon
+
+for L in LAYERS:
+    L.update(META[L['name']])
+SUMS = sum(L['sigma'] for L in LAYERS)
+ENC = STD / SUMS                  # buffer units per radian of slope
+GI = 1.5 * ENC                    # table index units per radian of reflected elevation
+print(f'ENC {ENC:.3f}/rad; reflection table spans {math.degrees(1 / GI):.0f} deg, {math.degrees(1 / 255 / GI):.2f} deg per entry')
+
+BANDS = []
+for L in LAYERS:
+    if not BANDS or BANDS[-1]['key'] != L['band']:
+        ds, de = L['fade'] or (1e9, 2e9)
+        BANDS.append(dict(key=L['band'], layers=[], ds=ds, de=de, fade=L['fade']))
+    BANDS[-1]['layers'].append(L)
+
+
+def smoothstep(a, b, x):
+    t = np.clip((x - a) / (b - a), 0, 1)
+    return t * t * (3 - 2 * t)
+
+
+def fresnel(psi):
+    """unpolarised Fresnel reflectance of water for grazing angle psi (radians from the surface)."""
+    n = 1.34
+    ci = np.clip(np.sin(psi), 1e-4, 1)
+    st = np.sqrt(1 - ci * ci) / n
+    ct = np.sqrt(1 - st * st)
+    rs = ((ci - n * ct) / (ci + n * ct)) ** 2
+    rp = ((n * ci - ct) / (n * ci + ct)) ** 2
+    return .5 * (rs + rp)
+
+
+def vignette(x, y):
+    """lens falloff (linear light) at x vh right of centre, y vh below the horizon."""
+    r = np.hypot(x, y - (50 - HORIZON))
+    return 1 - OPT.get('vig', .22) * smoothstep(45, 135, r)
+
+
+def grid(nx=int(WS * PPV), ny=int(SEA * PPV)):
+    xs = (np.arange(nx) + .5) / nx * WS - WS / 2
+    ys = (np.arange(ny) + .5) / ny * SEA
+    X, Y = np.meshgrid(xs, ys)
+    az = np.arctan2(X, F)
+    th = np.arctan2(Y, np.hypot(F, X))
+    dist = np.minimum(CAM_M / np.tan(th), HORIZON_M)               # metres along the water
+    return X, Y, az, th, dist
+
+
+def variances(dist):
+    """resolved and unresolved slope variance (along, cross) at a ground distance."""
+    ra = rc = 0.; ua = uc = SIG_M ** 2
+    for B in BANDS:
+        v = np.clip((B['de'] - dist) / (B['de'] - B['ds']), 0, 1) ** 2
+        for L in B['layers']:
+            sa, sc = (L['sigma'] * L['fy']) ** 2, (L['sigma'] * L['fx']) ** 2
+            ra = ra + sa * v; rc = rc + sc * v
+            ua = ua + sa * (1 - v); uc = uc + sc * (1 - v)
+    return ra, rc, ua, uc
+
+
+# ---------------------------------------------------------------- shading model
+def radiance(az, psi, er, dist):
+    """linear radiance of a facet seen at grazing angle psi that mirrors sky elevation er."""
+    Fr = fresnel(np.clip(psi, .004, None))[..., None]
+    up = skymodel.sky(az, np.clip(er, 0, None))
+    # the aureole right around the sun is not separable in (azimuth, elevation): it is drawn by the glint lobe instead
+    lum = up @ np.array([.2126, .7152, .0722])
+    cap = OPT.get('skycap', .7)
+    up = up * (np.where(lum > cap / 2, cap / 2 + cap / 2 * (1 - np.exp(-(lum - cap / 2) / (cap / 2))), lum) / lum)[..., None]
+    # facets mirroring directions below the horizon see other waves: darker, bluish
+    seaself = skymodel.sky(az, np.full_like(er, math.radians(3))) * .5 + WATER
+    k = smoothstep(0, -math.radians(5), er)[..., None]
+    refl = up * (1 - k) + seaself * k
+    # light leaving the water: stronger on steep faces turned to the viewer (thin, backlit)
+    sss = WATER + np.array([.005, .024, .027]) * OPT.get('sss', .8) * smoothstep(.2, .8, psi)[..., None]
+    L = Fr * refl + (1 - Fr) * sss
+    hz = (1 - np.exp(-dist / HAZE_M))[..., None]
+    L = L * (1 - hz) + skymodel.sky(az, np.full_like(er, math.radians(.3))) * hz
+    return L * vignette(F * np.tan(az), F * np.tan(np.arctan(dist * 0 + CAM_M / np.maximum(dist, 1)) ) / np.cos(az))[..., None]
+
+
+M_P3 = np.array([[.8225, .1774, 0], [.0332, .9669, 0], [.0171, .0724, .9108]])     # linear sRGB -> linear Display P3
+eotf = lambda v: np.where(v <= .04045, v / 12.92, ((np.clip(v, 0, None) + .055) / 1.055) ** 2.4)
+oetf = lambda v: np.where(v <= .0031308, 12.92 * v, 1.055 * np.clip(v, 1e-9, None) ** (1 / 2.4) - .055)
+to_p3 = lambda v: np.clip(oetf(eotf(np.asarray(v, float)) @ M_P3.T), 0, 1)      # what the browser does to an sRGB image on a P3 display
+from_p3 = lambda v: np.clip(oetf(eotf(np.asarray(v, float)) @ np.linalg.inv(M_P3).T), 0, 1)
+
+
+def save_crops(name, img):
+    for w in VARIANTS:
+        n = int(round(img.shape[1] * w / WS / 2))
+        c = img.shape[1] // 2 - int(round(DX.get(w, 0) / WS * img.shape[1]))
+        Image.fromarray(img[:, c - n:c + n]).save(TEX / f'{name}{w}.png')
+
+
+def fit():
+    """E(x, y, r) ~ a(x, y) * A(r) + b(x, y): A is the feComponentTransfer table over the reflected
+    elevation r, a and b come from one RGBA overlay image (alpha = 1 - a, premultiplied colour = b).
+    E is averaged over the unresolved slopes of each row (visible facets only)."""
+    nx, ny, nr = 72, 120, 256
+    X, Y, az, th, dist = grid(nx, ny)
+    er = SUN_EL + (np.arange(nr) / 255 - .5) / GI
+    ra, rc, ua, uc = variances(dist)
+    AZ, TH, DI, R0 = az[..., None], th[..., None], dist[..., None], er[None, None, :]
+    # faces turned away from the viewer level off smoothly instead of running into the end of the table
+    lo, sl = OPT.get('erlo', -.14), .06
+    R = lo + sl * np.logaddexp(0, (R0 - lo) / sl)
+    su = np.sqrt(ua)[..., None]
+    E = 0.; W = 0.
+    for t in np.linspace(-2.6, 2.6, 11):
+        d = su * t
+        psi = .015 + .02 * np.logaddexp(0, ((TH + R0) / 2 + d - .015) / .02)
+        w = math.exp(-t * t / 2) * np.clip(np.sin(psi), 0, None)
+        shape = np.broadcast_shapes(AZ.shape, R.shape)
+        E = E + w[..., None] * radiance(np.broadcast_to(AZ, shape), psi, R + 2 * d, np.broadcast_to(DI, shape))
+        W = W + w
+    E = tonemap(E / np.maximum(W, 1e-6)[..., None])                              # ny, nx, nr, 3
+    # veiling glare of the lens around the glitter path: mean glint coverage, blurred wide
+    from scipy.ndimage import gaussian_filter
+    sa, sc_ = ra + ua, rc + uc
+    psi_s = (th + SUN_EL) / 2
+    amp = fresnel(psi_s) * E_SUN.mean() / (4 * np.sin(psi_s)) / (2 * math.pi * np.sqrt(sa * sc_)) * np.exp(-dist / HAZE_M)
+    bst = np.cos(th) * (SUN_AZ - az) / (math.sin(SUN_EL) + np.sin(th))
+    cover = 1 - np.exp(-amp * np.exp(-(((SUN_EL - th) / 2) ** 2 / (2 * sa) + bst ** 2 / (2 * sc_))))
+    veil = gaussian_filter(np.pad(cover, ((40, 0), (0, 0)), mode='edge'), (ny / SEA * 5, nx / WS * 5))[40:]
+    veil += .5 * gaussian_filter(np.pad(cover, ((40, 0), (0, 0)), mode='edge'), (ny / SEA * 18, nx / WS * 18))[40:]
+    E = np.clip(E + OPT.get('veil', .12) * veil[:, :, None, None] * np.array([1., .93, .8]), 0, 1)
+    # how likely each resolved reflected elevation is on a row
+    sr = np.maximum(2 * np.sqrt(ra), .05)[..., None]
+    wr = np.exp(-((R0 - TH) / sr) ** 2 / 2) * np.clip((TH + R0) / 2, 0, None) + 2e-3 * (W > 1e-6)
+    wr = wr / wr.sum(2, keepdims=True)
+    def als(E):
+        a = np.ones((ny, nx, 3)); b = np.zeros((ny, nx, 3))
+        for it in range(40):
+            num = (wr[..., None] * a[:, :, None, :] * (E - b[:, :, None, :])).sum((0, 1))
+            den = (wr[..., None] * (a ** 2)[:, :, None, :]).sum((0, 1)) + 1e-9
+            A = np.clip(num / den, 0, 1)                                         # nr, 3
+            Am = (wr[..., None] * A).sum(2, keepdims=True)
+            Em = (wr[..., None] * E).sum(2, keepdims=True)
+            cov = (wr[..., None] * (E - Em) * (A - Am)).sum(2)
+            var = (wr[..., None] * (A - Am) ** 2).sum(2) + 1e-9
+            a = np.clip(cov / var, .02, None)
+            sc = a.max((0, 1)); a /= sc; A = np.clip(A * sc, 0, 1)
+            Am = (wr[..., None] * A).sum(2, keepdims=True)
+            b = np.clip(Em[:, :, 0] - a * Am[:, :, 0], 0, 1)
+        err = np.sqrt((wr[..., None] * (E - a[:, :, None, :] * A - b[:, :, None, :]) ** 2).sum(2).mean())
+        return A, a, b, err
+
+    out = {}
+    rng = np.random.default_rng(5)
+    for gm in ('', 'p'):
+        # the P3 variant is fitted to the P3 encoding of the same colours; its images are stored so that the
+        # browser's sRGB -> P3 conversion of them gives the fitted numbers
+        A, a, b, err = als(to_p3(E) if gm else E)
+        print(f'reflection fit{gm or " "} rms error {err * 255:.2f} levels; a {a.min():.2f}..{a.max():.2f}')
+        for name, v in (('ova', a), ('ovb', b)):
+            img = zoom(from_p3(v) if gm else v, (SEA * PPV / ny, WS * PPV / nx, 1), order=1, mode='nearest')
+            img = img * 255 + rng.random(img.shape) - rng.random(img.shape)
+            save_crops(name + gm, np.clip(img + .5, 0, 255).astype(np.uint8))
+        out[gm] = A
+    print('LUT', [(round(math.degrees(er[i])), [round(float(v), 2) for v in out[''][i]]) for i in range(0, 256, 24)])
+    return out
+
+
+def bias_images():
+    X, Y, az, th, dist = grid()
+    rng = np.random.default_rng(3)
+    dith = lambda v: np.clip(v * 255 + .5, 0, 255).astype(np.uint8)     # no dither: the per-pixel noise of the filter hides the steps
+    # V: moves the mirror-the-sun slope to mid-gray in R (cross) and G/B (along)
+    sden = math.sin(SUN_EL) + np.sin(th)
+    bstar = np.cos(th) * (SUN_AZ - az) / sden
+    r = .5 - ENC * bstar / KV
+    g = .5 + ENC * (th - SUN_EL) / 2 / KV
+    save_crops('bias', dith(np.stack([r, g, g], -1)))
+    # P3 displays: store what the browser's sRGB -> P3 conversion turns into .5 + M (v - .5), so the whole
+    # slope buffer arrives as one linear mix that the filter matrix undoes
+    save_crops('biasp', dith(from_p3(np.clip(.5 + (np.stack([r, g, g], -1) - .5) @ M_P3.T, 0, 1))))
+    # W: per-pixel gain so the fixed lobe table matches the local glitter footprint
+    ra, rc, ua, uc = variances(dist)
+    psi = (th + SUN_EL) / 2
+    amp = fresnel(psi) * E_SUN.mean() / (4 * np.sin(psi)) / (2 * math.pi * np.sqrt(ua * uc))
+    amp = amp * np.exp(-dist / HAZE_M)
+    t = np.sqrt(2 * np.log(np.maximum(amp / .35, 1.0001)))
+    rhalf = RHO * math.sqrt(.35)
+    gr = np.clip(rhalf / (ENC * np.sqrt(uc) * t + 1e-6), K2, GMAX)
+    ga = np.clip(rhalf / (ENC * np.sqrt(ua) * t + 1e-6), K2, GMAX)
+    dith = lambda v: np.clip(v * 255 + .5, 0, 255).astype(np.uint8)
+    enc = lambda v: np.clip((v - K2) / K1, 0, 1)
+    print(f'glint gain cross {gr.min():.2f}..{gr.max():.2f}, along {ga.min():.2f}..{ga.max():.2f}; amp {amp.min():.1f}..{amp.max():.0f}')
+    save_crops('gain', dith(enc(np.stack([gr, ga, ga], -1))))
+    # P3 displays: the browser converts the image, and the cross-slope channel arrives scaled by M_P3[0, 0]
+    save_crops('gainp', dith(from_p3(enc(np.stack([gr / M_P3[0, 0], ga / M_P3[1, 1], ga / M_P3[1, 1]], -1)))))
+
+
+def sky_image():
+    """the visible sky: cumulus OVER cirrus OVER clear air, composited in linear light, then tone-mapped."""
+    S = SKY
+    v = np.load(S / 'view_clear.npy')                             # x -220..220, y 48..-2 vh
+    for name in ('view_clouds_far', 'view_clouds_near'):
+        if name not in OPT.get('noclouds', ['view_clouds_near']) and (S / f'{name}.npy').exists():
+            c = np.load(S / f'{name}.npy')
+            v = c[..., :3] * c[..., 3:] + (1 - c[..., 3:]) * v
+    ppv = v.shape[1] / 440
+    X, Y = np.meshgrid((np.arange(v.shape[1]) + .5) / ppv - 220, -(48 - (np.arange(v.shape[0]) + .5) / ppv))
+    img = tonemap(v * vignette(X, Y)[..., None])
+    # veiling glare where the glitter path meets the horizon
+    xs = F * math.tan(SUN_AZ)
+    img = np.clip(img + OPT.get('glare', .07) * (np.exp(-((X - xs) / 24) ** 2 / 2 - (np.clip(-Y, 0, None) / 6) ** 2 / 2))[..., None] * np.array([1., .93, .8]), 0, 1)
+    rng = np.random.default_rng(8)
+    img = img * 255 + rng.normal(size=img.shape[:2])[..., None] * OPT.get('skygrain', 0.)
+    Image.fromarray(np.clip(img + .5, 0, 255).astype(np.uint8)).save(TEX / 'sky.webp', quality=OPT.get('skyq', 95), method=6)
+
+
+NZH = 1200
+
+
+# The noise is laid over the bias image at a low opacity, which adds it to the slope before anything is rounded to
+# eight bits: stored at NZ_A times its amplitude in eighths of the range, at opacity NZ_O it moves the slope by
+# 'nzgain' times that many levels. It is sampled unfiltered, so its strength does not depend on the screen.
+NZ_A = 8. / max(OPT.get('jitter', 1.), OPT.get('jitterfar', 3.), OPT.get('dither', 1.5))
+NZ_O = 1 / (1 + KV * NZ_A * 255 / 16 / OPT.get('nzgain', .8)) if OPT.get('noise', True) else 0.
+
+
+def noise_image():
+    """R: strong jitter of the cross slope (sub-pixel sparkle), G/B: one-level dither of the along slope."""
+    from scipy.ndimage import gaussian_filter
+    rng = np.random.default_rng(99)
+    out = []
+    for i in range(3):
+        a = rng.normal(size=(256, 256))
+        a = a - gaussian_filter(a, 1.2, mode='wrap')
+        u = a.ravel().argsort().argsort().reshape(a.shape) / (a.size - 1)
+        out.append(u if i == 0 else .5 + (u - .5) * OPT.get('dither', 1.5) / 8 * NZ_A)
+    out = np.tile(np.stack(out, -1)[:, :192], (5, 1, 1))[:NZH]
+    y = (np.arange(NZH) + .5) / NZH * SEA
+    d = F * H / (y * M)                                                          # metres
+    env = (OPT.get('jitter', 1.) + (OPT.get('jitterfar', 3.) - OPT.get('jitter', 1.)) * smoothstep(60, 500, d)) / 8 * NZ_A
+    out[..., 0] = .5 + (out[..., 0] - .5) * env[:, None]
+    Image.fromarray((out * 255 + .5).astype(np.uint8)).save(TEX / 'nz.png')
+
+
+def grain_image():
+    """film grain as a tile of black or white pixels with a small alpha: plain alpha blending adds or removes a little light."""
+    from scipy.ndimage import gaussian_filter
+    rng = np.random.default_rng(31)
+    n = rng.normal(size=(256, 256))
+    n = n - gaussian_filter(n, 1.5, mode='wrap')
+    n = n / n.std() * OPT.get('grain', 1.6)                                      # 8-bit levels at mid-gray
+    a = np.clip(np.abs(n) * 2 + rng.random(n.shape) - .5, 0, 255)
+    img = np.stack([np.where(n > 0, 255, 0)] * 3 + [a], -1)
+    Image.fromarray(img.astype(np.uint8), 'RGBA').save(TEX / 'grain.png', optimize=True)
+
+
+def tv(v):
+    return ' '.join(f'{x:.4f}'.rstrip('0').rstrip('.') for x in np.clip(v, 0, 1))
+
+
+PARTS = 5                                                                        # the wave buffer and four lookup images, stacked
+
+
+def filter_svg():
+    A = fit()
+    bias_images()
+    g = np.arange(256) / 255
+    lobe = np.clip(1 - ((g - .5) / RHO) ** 2, 0, 1)
+    u = 1 - g                                                                    # normalised squared distance
+    prof = 1 - np.exp(-OPT.get('gamp', 9.) * np.exp(-u * OPT.get('gfall', 7.3)))
+    prof = np.clip(prof - prof[0], 0, 1) / (1 - prof[0])                         # reaches zero at the rim of the lobe (u = 1)
+    bloom = OPT.get('bloom', 0)                                                 # vh
+    core, edge = np.array([1., .985, .95]), np.array(OPT.get('gedge', [1., .86, .66]))   # glint colour: clipped core, warm shoulder
+    out = ['<svg width="0" height="0" style="position:absolute" aria-hidden="true">']
+    for wv, gm in [(w, g) for w in VARIANTS for g in ('', 'p')]:
+        # on a P3 display sources and images are converted to P3 but filter constants are not
+        A_, co, ed = (A['p'], to_p3(core), to_p3(edge)) if gm else (A[''], core, edge)
+        qrow = lambda i: f'{co[i] - ed[i]:.4f} {co[i] - ed[i]:.4f} 0 0 {2 * ed[i] - co[i]:.4f}'
+        cg = 2 / (M_P3[1, 1] + M_P3[2, 1] + M_P3[2, 2] - (M_P3[1, 0] + M_P3[2, 0]) / M_P3[0, 0] * M_P3[0, 1])
+        cr = -cg * (M_P3[1, 0] + M_P3[2, 0]) / M_P3[0, 0]
+        mrow = f'{1.5 * cr:.5f} {1.5 * cg:.5f} {1.5 * cg:.5f} 0 {.5 - .75 * (cr + 2 * cg):.5f}' if gm else '0 1.5 1.5 0 -1'
+        # The lookup images are not filter inputs (an feImage costs Chromium two full passes a frame): they are painted
+        # below the wave buffer in the same element, and an offset brings each one over it. Everything is cropped to
+        # the top fifth of the element, where the buffer is.
+        sub = f'x="0" y="0" width="1" height="{1 / PARTS}"'
+        off = lambda k, res: f'<feOffset in="SourceGraphic" dy="{-k / PARTS}" {sub} result="{res}"/>'
+        kv = KV / (1 - NZ_O)
+        p = [off(1, 'V'),
+             f'<feComposite in="SourceGraphic" in2="V" operator="arithmetic" k2="1" k3="{kv:.5f}" k4="{-kv / 2:.5f}" {sub} result="N"/>',
+             f'<feColorMatrix in="N" type="matrix" values="{mrow}  {mrow}  {mrow}  0 0 0 0 1" {sub} result="GG"/>',
+             f'<feComponentTransfer in="GG" {sub} result="R"><feFuncR type="table" tableValues="{tv(A_[:, 0])}"/><feFuncG type="table" tableValues="{tv(A_[:, 1])}"/><feFuncB type="table" tableValues="{tv(A_[:, 2])}"/></feComponentTransfer>',
+             off(2, 'OA'), off(3, 'OB'),
+             f'<feComposite in="R" in2="OA" operator="arithmetic" k1="1" {sub} result="RA"/>',
+             f'<feComposite in="RA" in2="OB" operator="arithmetic" k2="1" k3="1" {sub} result="RB"/>']
+        merge = ['RB']
+        if OPT.get('glint', True):
+            p += [off(4, 'W'),
+                  f'<feComposite in="N" in2="W" operator="arithmetic" k1="{K1:.4f}" k2="{K2}" k3="{-K1 / 2:.4f}" k4="{.5 - K2 / 2}" {sub} result="NW"/>',
+                  f'<feComponentTransfer in="NW" {sub} result="P"><feFuncR type="table" tableValues="{tv(lobe)}"/><feFuncG type="table" tableValues="{tv(lobe)}"/></feComponentTransfer>',
+                  f'<feColorMatrix in="P" type="matrix" values="{qrow(0)}  {qrow(1)}  {qrow(2)}  1 1 0 0 -1" {sub} result="Q"/>',
+                  f'<feComponentTransfer in="Q" {sub} result="GL"><feFuncA type="table" tableValues="{tv(prof)}"/></feComponentTransfer>']
+            if bloom > 0:
+                p += [f'<feGaussianBlur in="GL" stdDeviation="{bloom / wv:.5f} {bloom / SEA / PARTS:.5f}" {sub} result="GB"/>']; merge += ['GB']
+            merge += ['GL']
+        p += [f'<feMerge {sub}>' + ''.join(f'<feMergeNode in="{m}"/>' for m in merge) + '</feMerge>']
+        out += [f'<filter id="sea{wv}{gm}" x="0" y="0" width="1" height="1" primitiveUnits="objectBoundingBox" color-interpolation-filters="sRGB">\n  '
+                + '\n  '.join(p) + '\n</filter>']
+    return '\n'.join(out) + '\n</svg>'
+
+
+# ---------------------------------------------------------------- wave planes
+def L_(v):
+    """a length that follows the two layout knobs: --ws widens the planes, --r lowers their raster density."""
+    return f'calc({v:.4f}cqh/var(--r))'
+
+
+def wave_plane(w, dfar, dn, kx, ky, inner):
+    """A wave plane. Chromium rasters a layer that is seen in perspective at the scale of its first pixel, rounded to
+    a whole number and never below one, so the far edge (the origin) is kept far enough away for that to round to
+    one: kx * F on a plain screen, further when the stage is scaled up (--s) or the plane is laid out coarser (--r)."""
+    d = f'max({dfar:.2f}, {kx * F * 1.02:.2f} * var(--s) * var(--r))'
+    return (f'<div class="p" style="width:calc({w:.3f}cqh*var(--ws)/var(--r));height:calc(({d} - {dn:.2f}) * {1 / ky:.6f}cqh / var(--r));margin-left:calc({-w / 2:.3f}cqh*var(--ws)/var(--r));'
+            f'transform:translate3d(0,{H}cqh,calc(({F} - {d}) * 1cqh)) rotateX(90deg) scale(calc({kx:.5f}*var(--r)),calc({ky:.5f}*var(--r)))">{inner}</div>\n')
+
+
+def build():
+    css = f'''
+* {{ box-sizing: border-box; margin: 0; }}
+:root {{ --w: 180cqh; --ws: 1; --r: 1; --s: 1; --dx: 0; --f: url(#sea180); --iv: url(textures/bias180.png); --ia: url(textures/ova180.png); --ib: url(textures/ovb180.png); --iw: url(textures/gain180.png); }}
+@media (min-aspect-ratio: 181/100) {{ :root {{ --w: 240cqh; --ws: 1.334; --f: url(#sea240); --iv: url(textures/bias240.png); --ia: url(textures/ova240.png); --ib: url(textures/ovb240.png); --iw: url(textures/gain240.png); }} }}
+@media (min-aspect-ratio: 241/100) {{ :root {{ --w: 360cqh; --ws: 2; --f: url(#sea360); --iv: url(textures/bias360.png); --ia: url(textures/ova360.png); --ib: url(textures/ovb360.png); --iw: url(textures/gain360.png); }} }}
+@media (max-aspect-ratio: 1/1) {{ :root {{ --w: 100cqh; --ws: .96; --dx: 20; --f: url(#sea100); --iv: url(textures/bias100.png); --ia: url(textures/ova100.png); --ib: url(textures/ovb100.png); --iw: url(textures/gain100.png); }} }}
+@media (color-gamut: p3) {{
+  :root {{ --f: url(#sea180p); --iv: url(textures/biasp180.png); --ia: url(textures/ovap180.png); --ib: url(textures/ovbp180.png); --iw: url(textures/gainp180.png); }}
+  @media (min-aspect-ratio: 181/100) {{ :root {{ --f: url(#sea240p); --iv: url(textures/biasp240.png); --ia: url(textures/ovap240.png); --ib: url(textures/ovbp240.png); --iw: url(textures/gainp240.png); }} }}
+  @media (min-aspect-ratio: 241/100) {{ :root {{ --f: url(#sea360p); --iv: url(textures/biasp360.png); --ia: url(textures/ovap360.png); --ib: url(textures/ovbp360.png); --iw: url(textures/gainp360.png); }} }}
+  @media (max-aspect-ratio: 1/1) {{ :root {{ --f: url(#sea100p); --iv: url(textures/biasp100.png); --ia: url(textures/ovap100.png); --ib: url(textures/ovbp100.png); --iw: url(textures/gainp100.png); }} }}
+}}
+/* --r lays the wave planes out coarser on tall windows, and --s (see .stage) computes the sea below the screen's
+   resolution on dense ones: together they keep the tile memory of the planes under Chromium's 512 MB budget, past
+   which layers stop being drawn. The tiers are measured, not derived. */
+@media (min-height: 1000px) {{ :root {{ --r: 1.25; }} }}
+@media (min-height: 1250px) {{ :root {{ --r: 1.56; }} }}
+@media (min-height: 1500px) {{ :root {{ --r: 2; }} }}
+@media (min-height: 1800px) {{ :root {{ --r: 2.5; }} }}
+@media (min-height: 2200px) {{ :root {{ --r: 3.2; }} }}
+@media (min-resolution: 1.5x) {{
+  :root {{ --s: 1.5; }}
+  @media (min-height: 700px) {{ :root {{ --r: 1.25; }} }}
+  @media (min-height: 850px) {{ :root {{ --r: 1.56; }} }}
+  @media (min-height: 1000px) {{ :root {{ --r: 2; }} }}
+  @media (min-height: 1150px) {{ :root {{ --r: 2.5; }} }}
+  @media (min-height: 1300px) {{ :root {{ --r: 3; }} }}
+  @media (min-height: 1500px) {{ :root {{ --r: 3.5; }} }}
+  @media (min-height: 1800px) {{ :root {{ --r: 4.2; }} }}
+}}
+@media (min-resolution: 2.5x) {{ :root {{ --s: 2.25; }} }}
+html, body {{ height: 100%; overflow: hidden; background: #000; }}
+.sky, .lip {{ position: absolute; left: 50%; top: {HORIZON - 48}vh; width: 440vh; height: 50vh; margin-left: calc(-220vh + var(--dx) * 1vh);
+  will-change: transform; animation: drift 700s ease-in-out infinite alternate;
+  background: url(textures/sky.webp) 0 0 / 100% 100%; }}
+/* The filter runs once per pixel of the sea, so on dense screens the sea is laid out --s times smaller and scaled
+   back up: lengths inside .stage are in cqh (1% of its height). A perspective with a minute tilt in a preserve-3d context makes
+   Chromium keep the filtered surface at the layout resolution instead of re-rendering it at the scaled-up size
+   (the tilt moves nothing by more than a hundredth of a pixel). */
+.stage {{ position: absolute; left: 0; top: 0; width: calc(100vw / var(--s)); height: calc(100vh / var(--s)); container-type: size;
+  transform-origin: 0 0; transform-style: preserve-3d; transform: perspective(100000px) rotateX(.01deg) scale(var(--s)); }}
+/* .sea is what the filter reads: the wave buffer on top (the only part the filter outputs, and the only part on
+   screen), and below it the four lookup images the filter combines it with */
+.sea {{ position: absolute; left: 50%; width: var(--w); margin-left: calc(var(--w) / -2); top: {HORIZON}cqh; height: {SEA * PARTS}cqh; filter: var(--f); }}
+.buf {{ position: absolute; left: 0; top: 0; width: 100%; height: {SEA}cqh; overflow: hidden;
+  background: #808080; perspective: {F}cqh; perspective-origin: calc(50% + var(--dx) * 1cqh) 0; }}
+.fv, .fa, .fb, .fw {{ position: absolute; left: 0; width: 100%; height: {SEA}cqh; background: 0 0 / 100% 100% no-repeat; }}
+.fv {{ top: {SEA}cqh; background-image: var(--iv); }}
+.fa {{ top: {2 * SEA}cqh; background-image: var(--ia); }}
+.fb {{ top: {3 * SEA}cqh; background-image: var(--ib); }}
+.fw {{ top: {4 * SEA}cqh; background-image: var(--iw); }}
+/* the noise over the slope bias */
+.fv::after {{ content: ""; position: absolute; inset: 0; background: url(textures/nz.png) 0 0 / 9.6cqh 100% repeat-x; image-rendering: pixelated; opacity: {NZ_O:.5f}; }}
+body.raw .sea {{ filter: none; }}
+/* the last few pixels of sea melt into the sky, as through a real lens */
+.lip {{ top: {HORIZON}vh; height: .3vh; background-position: 0 -48vh; background-size: 440vh 50vh;
+  -webkit-mask-image: linear-gradient(#000a, #0000); mask-image: linear-gradient(#000a, #0000); }}
+/* film grain and the veiling glare of a sun just outside the frame, over sky and sea alike */
+.lens {{ position: absolute; inset: 0; pointer-events: none;
+  background: url(textures/grain.png) 0 0 / 256px 256px,
+    radial-gradient(circle at calc(50% + var(--dx) * 1vh + {F * math.tan(SUN_AZ):.1f}vh) {HORIZON - F * math.tan(SUN_EL) / math.cos(SUN_AZ):.1f}vh, #fff1d81f, #fff1d80d 55vh, #fff1d800 120vh); }}
+@media (min-resolution: 1.5x) {{ .lens {{ background-size: 128px 128px, auto; }} }}
+@keyframes drift {{ from {{ transform: translateX(-2vh); }} to {{ transform: translateX(2vh); }} }}
+.p, .f {{ position: absolute; left: calc(50% + var(--dx) * 1cqh); top: 0; transform-origin: 50% 0; }}
+.lx, .ly {{ position: absolute; display: block; will-change: transform; }}
+@media (prefers-reduced-motion: reduce) {{ .lx, .ly, .sky, .lip {{ animation-play-state: paused; }} }}
+@keyframes mx {{ to {{ transform: translate3d(var(--t), 0, 0); }} }}
+@keyframes my {{ to {{ transform: translate3d(0, var(--t), 0); }} }}
+'''
+    html = ''
+    acc = 0.
+    dn = D0 * .97
+    skip = OPT.get('skip', [])
+    for B in BANDS:
+        ds, de = B['ds'], B['de']
+        dfar = min(de, 12000) * M * 1.06
+        for L in B['layers']:
+            acc += L['sigma']
+            if L['name'] in skip:
+                continue
+            T = L['tile'] * M
+            kx = T / TW
+            ky = kx * AN
+            th_ = T / ky
+            df = max(dfar, kx * F * 1.02)                # origin far enough that the layer is not rastered above 1:1
+            ww = WP * dfar / F * 1.03
+            w, h = ww / kx, (df - dn) / ky
+            c = math.sqrt(G * L['lam'] / (2 * math.pi))
+            hd = math.radians(L['heading'])
+            vx, vy = c * math.sin(hd), c * math.cos(hd)
+            tx, ty = L['tile'] / abs(vx), L['tile'] / abs(vy)
+            print(f"{L['name']}: tile {L['tile']:7.2f} m  kx {kx:7.3f}  plane {w:6.1f} x {h:6.1f} vh  to {df / M:7.0f} m  fade {ds:5.0f}-{de:5.0f} m  T {tx:6.1f}/{ty:5.1f} s")
+            html += wave_plane(w, dfar, dn, kx, ky,
+                          f'<i class="lx" style="inset:0 0 0 {L_(-TW)};--t:{L_(TW)};animation:mx {tx:.2f}s linear infinite{" reverse" if vx < 0 else ""}">'
+                          f'<i class="ly" style="inset:{L_(-th_)} 0 0 0;--t:{L_(th_)};animation:my {ty:.2f}s linear infinite{" reverse" if vy < 0 else ""};opacity:{L["sigma"] / acc:.4f};'
+                          f'background:url(textures/{L["name"]}.png) 0 0/{L_(TW)} {L_(th_)}"></i></i>')
+        # gray plane on the water that removes this band (and everything finer) with distance
+        if not B['fade']:
+            continue
+        dfar = max(max(b_['layers'][0]['tile'] * M / TW * F * 1.02 for b_ in BANDS[:BANDS.index(B) + 1]), dfar) * 1.01
+        near = max(dn, ds * M * .96)
+        LF = 32.
+        kx = WP * dfar / F * 1.05 / LF
+        df = kx * F * 1.7                                # far origin: rastered at 32 x 64 cqh, up to --s = 2.5
+        ky = (df - near) / (2 * LF)
+        p1, p2 = (df - de * M) / (df - near) * 100, (df - ds * M) / (df - near) * 100
+        html += (f'<div class="f" style="width:{LF}cqh;height:{2 * LF}cqh;margin-left:{-LF / 2}cqh;background:linear-gradient(#808080 {p1:.4f}%,#80808000 {p2:.4f}%);'
+                 f'transform:translate3d(0,{H}cqh,{F - df:.2f}cqh) rotateX(90deg) scale({kx:.5f},{ky:.5f})"></div>\n')
+    return css, html
+
+
+sky_image()
+noise_image()
+grain_image()
+css, html = build()
+(ROOT / 'style.css').write_text('/* generated by tools/build.py: edit the generator, not this file */' + css)
+(ROOT / 'index.html').write_text(f'''<!doctype html>
+<!-- generated by tools/build.py: edit the generator, not this file -->
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#16324a">
+<meta name="description" content="只用 HTML 與 CSS 做出的逆光海面，沒有 JavaScript。">
+<title>海</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main role="img" aria-label="逆光的海面：低角度的太陽在畫面外的左上方，卷雲散在天空，海面上有一道通往海平線的波光">
+<div class="sky"></div>
+<div class="stage"><div class="sea"><div class="buf">
+{html}</div><div class="fv"></div><div class="fa"></div><div class="fb"></div><div class="fw"></div></div></div>
+<div class="lip"></div>
+<div class="lens"></div>
+</main>
+{filter_svg()}
+</body>
+</html>
+''')

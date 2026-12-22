@@ -6,7 +6,11 @@
 .vscode/
 .claude/
 
-# 跑 tools/bake.py 時的 Python 環境
+# 產生紋理時的中間檔（天空的輻射資料等，可由 tools/ 重新產生）與實驗用的草稿
+build/
+lab/
+
+# 跑 tools/ 底下程式時的 Python 環境
 __pycache__/
 *.py[cod]
 .venv/
