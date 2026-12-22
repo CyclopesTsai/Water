@@ -20,19 +20,21 @@ SOFT = 0.49               # slopes are soft-clipped (tanh) to +-SOFT around mid-
 # headings so the pattern evolves instead of sliding. Lengths in metres, heading in degrees (0 = toward
 # the camera, + = to the right), sigma = rms slope of one texture, chop = crest sharpening,
 # fade = (start, end) distance over which the band is removed (None = kept to the horizon).
-def _band(key, lmin, lmax, sigma, heads, spread, chop, fade, patch=0.):
+def _band(key, lmin, lmax, sigma, heads, spread, chop, fade, patch=0., draw=True):
     return [dict(name=f'{key}{i + 1}', band=key, tile=round(64 * lmin * (1 if i == 0 else .83), 2), lmin=lmin, lmax=lmax,
-                 heading=h, spread=spread, sigma=sigma, chop=chop, fade=fade, patch=patch) for i, h in enumerate(heads)]
+                 heading=h, spread=spread, sigma=sigma, chop=chop, fade=fade, patch=patch, draw=draw) for i, h in enumerate(heads)]
 
 # patch = how unevenly the ripples of a band are spread (gusts, bunching on longer waves)
 LAYERS = (
-    _band('a', .05, .16, .085, (22,), 1.2, .10, (24, 40), .8) +
-    _band('b', .15, .50, .055, (-10, 18), 1.5, .20, (46, 82), .6) +
-    _band('c', .45, 1.5, .065, (14, -16), 2, .34, (78, 155), .3) +
-    _band('d', 1.4, 4.5, .052, (-8, 16), 1.6, .38, (109, 260)) +
-    _band('e', 4.2, 14., .045, (10, -14), 1.6, .32, (189, 450)) +
-    _band('f', 13., 45., .034, (4, -18), 2, .26, (333, 800)) +
-    _band('g', 40., 140, .018, (-6,), 4, .15, (600, 1500)) +
+    # ripples of 5 to 16 cm are smaller than a pixel from this camera: band a is not drawn, its roughness
+    # widens the glint and feeds the sparkle noise instead
+    _band('a', .05, .16, .085, (22,), 1.2, .10, None, .8, draw=False) +
+    _band('b', .15, .50, .055, (-10, 18), 1.5, .20, (35, 64), .6) +
+    _band('c', .45, 1.5, .065, (14, -16), 2, .34, (61, 111), .3) +
+    _band('d', 1.4, 4.5, .052, (-8, 16), 1.6, .38, (107, 192)) +
+    _band('e', 4.2, 14., .045, (10, -14), 1.6, .32, (185, 339)) +
+    _band('f', 13., 45., .034, (4, -18), 1.5, .26, (326, 606)) +
+    _band('g', 40., 140, .018, (-6,), 2.4, .15, (572, 1070)) +
     _band('h', 120, 500, .011, (150,), 5, .0, None)
 )
 

@@ -33,7 +33,7 @@ DX = {100: 20.}                   # portrait: shift the lens so the glitter path
 WP = 180.                         # width covered by the wave planes at --ws: 1 (vh)
 PPV = 3                           # filter image pixels per vh
 TW = 25.6 / OPT.get('res', 1.)    # local width of one texture tile (vh): 512 texels -> 256 CSS px at 1000 px tall
-AN = 2.2                          # planes are rasterised this much coarser along the view axis
+AN = OPT.get('an', 1.)            # raster pitch of the planes along the view axis, relative to across it
 REF_F_PX = F * 10 * 2             # focal length in device px on the reference display (1000 px tall, dpr 2)
 D0 = F * H / SEA                  # distance (vh) at the bottom edge of the sea element
 KV = .6                           # gain of the bias image inside the filter
@@ -44,7 +44,7 @@ RHO = .1                          # radius of the glint lobe tables (buffer unit
 SIG_M = OPT.get('micro', .018)    # rms slope per axis of ripples shorter than the finest texture
 E_SUN = np.array(SUNJ['sun_irradiance_sea_level']) * OPT.get('sun', .75)   # direct sun irradiance, sky-radiance units
 WATER = np.array(OPT.get('water', [.004, .017, .028]))
-HAZE_M = OPT.get('haze', 18000.)  # aerial perspective e-folding distance (m)
+HAZE_M = OPT.get('haze', 11000.)  # aerial perspective e-folding distance (m)
 HORIZON_M = 3570 * math.sqrt(CAM_M)   # distance of the geometric horizon
 
 for L in LAYERS:
@@ -58,7 +58,7 @@ BANDS = []
 for L in LAYERS:
     if not BANDS or BANDS[-1]['key'] != L['band']:
         ds, de = L['fade'] or (1e9, 2e9)
-        BANDS.append(dict(key=L['band'], layers=[], ds=ds, de=de, fade=L['fade']))
+        BANDS.append(dict(key=L['band'], layers=[], ds=ds, de=de, fade=L['fade'], draw=L['draw']))
     BANDS[-1]['layers'].append(L)
 
 
@@ -94,16 +94,58 @@ def grid(nx=int(WS * PPV), ny=int(SEA * PPV)):
     return X, Y, az, th, dist
 
 
-def variances(dist):
-    """resolved and unresolved slope variance (along, cross) at a ground distance."""
-    ra = rc = 0.; ua = uc = SIG_M ** 2
+PPC = OPT.get('ppc', 12.)         # pixels of the filtered surface per cqh that the variance split is worked out for
+KN = .5                           # gain of the sparkle noise inside the filter
+_D = np.geomspace(4., HORIZON_M, 160)
+
+
+def _pixel_share(L):
+    """share of a layer's along and cross slope variance that survives averaging over one pixel's footprint on
+    the water, at every distance of _D: what a pixel can still show of this layer."""
+    lam = np.geomspace(L['lmin'], L['lmax'], 24)[:, None, None]
+    dl = np.radians(np.linspace(-150, 150, 61))[None, :, None]
+    wgt = np.clip(np.cos(dl / 2), 0, None) ** (4 * L['spread'])
+    phi = math.radians(L['heading']) + dl
+    rho = np.hypot(_D, CAM_M)[None, None, :]
+    wd = rho / (F * PPC)                                   # footprint across the view axis (m)
+    ln = wd * rho / CAM_M                                  # and along it
+    att = np.sinc(np.cos(phi) * ln / lam) ** 2 * np.sinc(np.sin(phi) * wd / lam) ** 2
+    wa, wc = wgt * np.cos(phi) ** 2, wgt * np.sin(phi) ** 2
+    return (wa * att).mean(0).sum(0) / wa.sum(), (wc * att).mean(0).sum(0) / wc.sum()
+
+
+def _split():
+    """slope variance at every distance of _D, along and cross: drawn by the wave planes, of pixel size but not
+    drawn (it becomes the sparkle noise), and smaller than a pixel (it widens the glint and blurs the reflection)."""
+    z = lambda: np.zeros(len(_D))
+    ra, rc, ja, jc = z(), z(), z(), z()
+    ua, uc = z() + SIG_M ** 2, z() + SIG_M ** 2
     for B in BANDS:
-        v = np.clip((B['de'] - dist) / (B['de'] - B['ds']), 0, 1) ** 2
+        v = np.clip((B['de'] - _D) / (B['de'] - B['ds']), 0, 1) ** 2 if B['draw'] else 0.
         for L in B['layers']:
             sa, sc = (L['sigma'] * L['fy']) ** 2, (L['sigma'] * L['fx']) ** 2
-            ra = ra + sa * v; rc = rc + sc * v
-            ua = ua + sa * (1 - v); uc = uc + sc * (1 - v)
-    return ra, rc, ua, uc
+            ka, kc = _pixel_share(L)
+            ra += sa * ka * v; rc += sc * kc * v
+            ja += sa * ka * (1 - v); jc += sc * kc * (1 - v)
+            ua += sa * (1 - ka); uc += sc * (1 - kc)
+    return ra, rc, ja, jc, ua, uc
+
+
+_SPLIT = None
+
+
+def split(dist):
+    global _SPLIT
+    if _SPLIT is None:
+        _SPLIT = _split()
+    return [np.interp(np.log(dist), np.log(_D), t) for t in _SPLIT]
+
+
+def variances(dist):
+    """slope variance (along, cross) at a ground distance: what each pixel carries (drawn waves and sparkle noise)
+    and what is too fine for a pixel."""
+    ra, rc, ja, jc, ua, uc = split(dist)
+    return ra + ja, rc + jc, ua, uc
 
 
 # ---------------------------------------------------------------- shading model
@@ -172,7 +214,7 @@ def fit():
     cover = 1 - np.exp(-amp * np.exp(-(((SUN_EL - th) / 2) ** 2 / (2 * sa) + bst ** 2 / (2 * sc_))))
     veil = gaussian_filter(np.pad(cover, ((40, 0), (0, 0)), mode='edge'), (ny / SEA * 5, nx / WS * 5))[40:]
     veil += .5 * gaussian_filter(np.pad(cover, ((40, 0), (0, 0)), mode='edge'), (ny / SEA * 18, nx / WS * 18))[40:]
-    E = np.clip(E + OPT.get('veil', .12) * veil[:, :, None, None] * np.array([1., .93, .8]), 0, 1)
+    E = np.clip(E + OPT.get('veil', .07) * veil[:, :, None, None] * np.array([1., .95, .86]), 0, 1)
     # how likely each resolved reflected elevation is on a row
     sr = np.maximum(2 * np.sqrt(ra), .05)[..., None]
     wr = np.exp(-((R0 - TH) / sr) ** 2 / 2) * np.clip((TH + R0) / 2, 0, None) + 2e-3 * (W > 1e-6)
@@ -259,32 +301,40 @@ def sky_image():
     Image.fromarray(np.clip(img + .5, 0, 255).astype(np.uint8)).save(TEX / 'sky.webp', quality=OPT.get('skyq', 95), method=6)
 
 
-NZH = 1200
-
-
-# The noise is laid over the bias image at a low opacity, which adds it to the slope before anything is rounded to
-# eight bits: stored at NZ_A times its amplitude in eighths of the range, at opacity NZ_O it moves the slope by
-# 'nzgain' times that many levels. It is sampled unfiltered, so its strength does not depend on the screen.
-NZ_A = 8. / max(OPT.get('jitter', 1.), OPT.get('jitterfar', 3.), OPT.get('dither', 1.5))
-NZ_O = 1 / (1 + KV * NZ_A * 255 / 16 / OPT.get('nzgain', .8)) if OPT.get('noise', True) else 0.
+NZW, NZH, NZT = 192, 720, 16.     # one noise tile: texels across, rows down the sea, width in cqh
 
 
 def noise_image():
-    """R: strong jitter of the cross slope (sub-pixel sparkle), G/B: one-level dither of the along slope."""
-    from scipy.ndimage import gaussian_filter
+    """Two sheets of slope noise (R: cross, G/B: along) that slide sideways in opposite directions; the filter adds
+    their mean to the slope buffer. Each row carries the slope variance that is of pixel size at its distance but
+    not drawn by a wave plane, so a pixel there is lit by the sun or not, as on water seen through a lens. The
+    noise never falls below the level that hides the eight-bit steps of the lookup images."""
+    from scipy.ndimage import gaussian_filter1d
     rng = np.random.default_rng(99)
-    out = []
-    for i in range(3):
-        a = rng.normal(size=(256, 256))
-        a = a - gaussian_filter(a, 1.2, mode='wrap')
-        u = a.ravel().argsort().argsort().reshape(a.shape) / (a.size - 1)
-        out.append(u if i == 0 else .5 + (u - .5) * OPT.get('dither', 1.5) / 8 * NZ_A)
-    out = np.tile(np.stack(out, -1)[:, :192], (5, 1, 1))[:NZH]
     y = (np.arange(NZH) + .5) / NZH * SEA
-    d = F * H / (y * M)                                                          # metres
-    env = (OPT.get('jitter', 1.) + (OPT.get('jitterfar', 3.) - OPT.get('jitter', 1.)) * smoothstep(60, 500, d)) / 8 * NZ_A
-    out[..., 0] = .5 + (out[..., 0] - .5) * env[:, None]
-    Image.fromarray((out * 255 + .5).astype(np.uint8)).save(TEX / 'nz.png')
+    d = np.minimum(CAM_M / (y / F), HORIZON_M)
+    _, _, ja, jc, _, _ = split(d)
+    sp = OPT.get('sparkle', 1.)
+    floor_c = (OPT.get('jitter', 1.) + (OPT.get('jitterfar', 3.) - OPT.get('jitter', 1.)) * smoothstep(60, 500, d)) / 255
+    floor_a = OPT.get('dither', 1.5) / 255
+    amp = [np.hypot(ENC * np.sqrt(jc) * sp, floor_c), np.hypot(ENC * np.sqrt(ja) * sp, floor_a)]     # buffer units
+    print(f'sparkle noise: cross {amp[0].min() * 255:.1f}..{amp[0].max() * 255:.1f} levels, along {amp[1].min() * 255:.1f}..{amp[1].max() * 255:.1f} levels')
+    for k in (1, 2):
+        ch = []
+        for i in range(2):
+            # facets are wider than tall on screen, and larger toward the camera
+            t = (y / SEA) ** 1.3
+            sx, sy = OPT.get('nzlen', .9) + 2. * t, .9 * t
+            fx = np.fft.rfftfreq(NZW)
+            a = np.fft.irfft(np.fft.rfft(rng.normal(size=(NZH, NZW)), axis=1) * np.exp(-2 * (math.pi * sx[:, None] * fx) ** 2), NZW, axis=1)
+            lv = [gaussian_filter1d(a, s_, axis=0, mode='nearest') if s_ else a for s_ in (0, .3, .6, .9)]
+            ix = np.clip(sy / .3, 0, 2.999); i0 = ix.astype(int); w = (ix - i0)[:, None]
+            a = np.stack(lv)[i0, np.arange(NZH)] * (1 - w) + np.stack(lv)[i0 + 1, np.arange(NZH)] * w
+            a /= a.std(1, keepdims=True)
+            v = np.clip(a * (amp[i] * math.sqrt(2) / KN)[:, None], -.49, .49) * 255 + 127.5
+            ch.append(v + (rng.random(v.shape) - .5))
+        rgb = np.stack([np.floor(ch[0] + .5), np.floor(ch[1] + .25), np.floor(ch[1] + .75)], -1)
+        Image.fromarray(np.clip(rgb, 0, 255).astype(np.uint8)).save(TEX / f'nz{k}.png', optimize=True)
 
 
 def grain_image():
@@ -303,7 +353,7 @@ def tv(v):
     return ' '.join(f'{x:.4f}'.rstrip('0').rstrip('.') for x in np.clip(v, 0, 1))
 
 
-PARTS = 5                                                                        # the wave buffer and four lookup images, stacked
+PARTS = 6                                                                        # the wave buffer, four lookup images and the noise, stacked
 
 
 def filter_svg():
@@ -315,7 +365,7 @@ def filter_svg():
     prof = 1 - np.exp(-OPT.get('gamp', 9.) * np.exp(-u * OPT.get('gfall', 7.3)))
     prof = np.clip(prof - prof[0], 0, 1) / (1 - prof[0])                         # reaches zero at the rim of the lobe (u = 1)
     bloom = OPT.get('bloom', 0)                                                 # vh
-    core, edge = np.array([1., .985, .95]), np.array(OPT.get('gedge', [1., .86, .66]))   # glint colour: clipped core, warm shoulder
+    core, edge = np.array([1., .985, .95]), np.array(OPT.get('gedge', [1., .92, .8]))   # glint colour: clipped core, warm shoulder
     out = ['<svg width="0" height="0" style="position:absolute" aria-hidden="true">']
     for wv, gm in [(w, g) for w in VARIANTS for g in ('', 'p')]:
         # on a P3 display sources and images are converted to P3 but filter constants are not
@@ -326,12 +376,12 @@ def filter_svg():
         mrow = f'{1.5 * cr:.5f} {1.5 * cg:.5f} {1.5 * cg:.5f} 0 {.5 - .75 * (cr + 2 * cg):.5f}' if gm else '0 1.5 1.5 0 -1'
         # The lookup images are not filter inputs (an feImage costs Chromium two full passes a frame): they are painted
         # below the wave buffer in the same element, and an offset brings each one over it. Everything is cropped to
-        # the top fifth of the element, where the buffer is.
+        # the top sixth of the element, where the buffer is.
         sub = f'x="0" y="0" width="1" height="{1 / PARTS}"'
         off = lambda k, res: f'<feOffset in="SourceGraphic" dy="{-k / PARTS}" {sub} result="{res}"/>'
-        kv = KV / (1 - NZ_O)
-        p = [off(1, 'V'),
-             f'<feComposite in="SourceGraphic" in2="V" operator="arithmetic" k2="1" k3="{kv:.5f}" k4="{-kv / 2:.5f}" {sub} result="N"/>',
+        p = [off(1, 'V'), off(5, 'Z'),
+             f'<feComposite in="SourceGraphic" in2="V" operator="arithmetic" k2="1" k3="{KV}" k4="{-KV / 2}" {sub} result="NV"/>',
+             f'<feComposite in="NV" in2="Z" operator="arithmetic" k2="1" k3="{KN}" k4="{-KN / 2}" {sub} result="N"/>',
              f'<feColorMatrix in="N" type="matrix" values="{mrow}  {mrow}  {mrow}  0 0 0 0 1" {sub} result="GG"/>',
              f'<feComponentTransfer in="GG" {sub} result="R"><feFuncR type="table" tableValues="{tv(A_[:, 0])}"/><feFuncG type="table" tableValues="{tv(A_[:, 1])}"/><feFuncB type="table" tableValues="{tv(A_[:, 2])}"/></feComponentTransfer>',
              off(2, 'OA'), off(3, 'OB'),
@@ -384,23 +434,19 @@ def build():
 /* --r lays the wave planes out coarser on tall windows, and --s (see .stage) computes the sea below the screen's
    resolution on dense ones: together they keep the tile memory of the planes under Chromium's 512 MB budget, past
    which layers stop being drawn. The tiers are measured, not derived. */
-@media (min-height: 1000px) {{ :root {{ --r: 1.25; }} }}
-@media (min-height: 1250px) {{ :root {{ --r: 1.56; }} }}
-@media (min-height: 1500px) {{ :root {{ --r: 2; }} }}
-@media (min-height: 1800px) {{ :root {{ --r: 2.5; }} }}
-@media (min-height: 2200px) {{ :root {{ --r: 3.2; }} }}
+@media (min-height: 1250px) {{ :root {{ --r: 1.5; }} }}
+@media (min-height: 1700px) {{ :root {{ --r: 3; }} }}
 @media (min-resolution: 1.5x) {{
   :root {{ --s: 1.5; }}
-  @media (min-height: 700px) {{ :root {{ --r: 1.25; }} }}
-  @media (min-height: 850px) {{ :root {{ --r: 1.56; }} }}
-  @media (min-height: 1000px) {{ :root {{ --r: 2; }} }}
-  @media (min-height: 1150px) {{ :root {{ --r: 2.5; }} }}
-  @media (min-height: 1300px) {{ :root {{ --r: 3; }} }}
-  @media (min-height: 1500px) {{ :root {{ --r: 3.5; }} }}
-  @media (min-height: 1800px) {{ :root {{ --r: 4.2; }} }}
+  @media (min-height: 1000px) {{ :root {{ --r: 1.25; }} }}
+  @media (min-height: 1200px) {{ :root {{ --r: 1.5; }} }}
+  @media (min-height: 1300px) {{ :root {{ --r: 2; }} }}
+  @media (min-height: 1700px) {{ :root {{ --r: 2.6; }} }}
 }}
 @media (min-resolution: 2.5x) {{ :root {{ --s: 2.25; }} }}
-html, body {{ height: 100%; overflow: hidden; background: #000; }}
+/* no painted page background (it would take a screen of tile memory): the dark colour scheme gives a dark backdrop */
+:root {{ color-scheme: dark; }}
+html, body {{ height: 100%; overflow: hidden; }}
 .sky, .lip {{ position: absolute; left: 50%; top: {HORIZON - 48}vh; width: 440vh; height: 50vh; margin-left: calc(-220vh + var(--dx) * 1vh);
   will-change: transform; animation: drift 700s ease-in-out infinite alternate;
   background: url(textures/sky.webp) 0 0 / 100% 100%; }}
@@ -411,7 +457,7 @@ html, body {{ height: 100%; overflow: hidden; background: #000; }}
 .stage {{ position: absolute; left: 0; top: 0; width: calc(100vw / var(--s)); height: calc(100vh / var(--s)); container-type: size;
   transform-origin: 0 0; transform-style: preserve-3d; transform: perspective(100000px) rotateX(.01deg) scale(var(--s)); }}
 /* .sea is what the filter reads: the wave buffer on top (the only part the filter outputs, and the only part on
-   screen), and below it the four lookup images the filter combines it with */
+   screen), and below it the four lookup images and the noise the filter combines it with */
 .sea {{ position: absolute; left: 50%; width: var(--w); margin-left: calc(var(--w) / -2); top: {HORIZON}cqh; height: {SEA * PARTS}cqh; filter: var(--f); }}
 .buf {{ position: absolute; left: 0; top: 0; width: 100%; height: {SEA}cqh; overflow: hidden;
   background: #808080; perspective: {F}cqh; perspective-origin: calc(50% + var(--dx) * 1cqh) 0; }}
@@ -420,8 +466,12 @@ html, body {{ height: 100%; overflow: hidden; background: #000; }}
 .fa {{ top: {2 * SEA}cqh; background-image: var(--ia); }}
 .fb {{ top: {3 * SEA}cqh; background-image: var(--ib); }}
 .fw {{ top: {4 * SEA}cqh; background-image: var(--iw); }}
-/* the noise over the slope bias */
-.fv::after {{ content: ""; position: absolute; inset: 0; background: url(textures/nz.png) 0 0 / 9.6cqh 100% repeat-x; image-rendering: pixelated; opacity: {NZ_O:.5f}; }}
+/* the sparkle noise: two sheets sliding past each other, so the pattern never stands still and never drifts */
+.fn {{ position: absolute; left: 0; top: {5 * SEA}cqh; width: 100%; height: {SEA}cqh; overflow: hidden; }}
+.fn::before, .fn::after {{ content: ""; position: absolute; inset: 0 -{NZT}cqh 0 0; background: url(textures/nz1.png) 0 0 / {NZT}cqh 100% repeat-x;
+  image-rendering: pixelated; will-change: transform; animation: nz {NZT / OPT.get('nzspeed', 1.3):.2f}s linear infinite; }}
+.fn::after {{ background-image: url(textures/nz2.png); opacity: .5; animation-duration: {NZT / OPT.get('nzspeed', 1.3) / .87:.2f}s; animation-direction: reverse; }}
+@keyframes nz {{ to {{ transform: translate3d(-{NZT}cqh, 0, 0); }} }}
 body.raw .sea {{ filter: none; }}
 /* the last few pixels of sea melt into the sky, as through a real lens */
 .lip {{ top: {HORIZON}vh; height: .3vh; background-position: 0 -48vh; background-size: 440vh 50vh;
@@ -434,7 +484,10 @@ body.raw .sea {{ filter: none; }}
 @keyframes drift {{ from {{ transform: translateX(-2vh); }} to {{ transform: translateX(2vh); }} }}
 .p, .f {{ position: absolute; left: calc(50% + var(--dx) * 1cqh); top: 0; transform-origin: 50% 0; }}
 .lx, .ly {{ position: absolute; display: block; will-change: transform; }}
-@media (prefers-reduced-motion: reduce) {{ .lx, .ly, .sky, .lip {{ animation-play-state: paused; }} }}
+/* a plane reaches much further than its waves do (see wave_plane in tools/build.py): the texture is painted on the
+   near part only, and the empty rest of the layer costs no memory */
+.ly::before {{ content: ""; position: absolute; left: 0; right: 0; bottom: 0; height: var(--h); background: var(--i) 0 100% / var(--b); }}
+@media (prefers-reduced-motion: reduce) {{ .lx, .ly, .sky, .lip, .fn::before, .fn::after {{ animation-play-state: paused; }} }}
 @keyframes mx {{ to {{ transform: translate3d(var(--t), 0, 0); }} }}
 @keyframes my {{ to {{ transform: translate3d(0, var(--t), 0); }} }}
 '''
@@ -447,7 +500,7 @@ body.raw .sea {{ filter: none; }}
         dfar = min(de, 12000) * M * 1.06
         for L in B['layers']:
             acc += L['sigma']
-            if L['name'] in skip:
+            if L['name'] in skip or not L['draw']:
                 continue
             T = L['tile'] * M
             kx = T / TW
@@ -464,9 +517,9 @@ body.raw .sea {{ filter: none; }}
             html += wave_plane(w, dfar, dn, kx, ky,
                           f'<i class="lx" style="inset:0 0 0 {L_(-TW)};--t:{L_(TW)};animation:mx {tx:.2f}s linear infinite{" reverse" if vx < 0 else ""}">'
                           f'<i class="ly" style="inset:{L_(-th_)} 0 0 0;--t:{L_(th_)};animation:my {ty:.2f}s linear infinite{" reverse" if vy < 0 else ""};opacity:{L["sigma"] / acc:.4f};'
-                          f'background:url(textures/{L["name"]}.png) 0 0/{L_(TW)} {L_(th_)}"></i></i>')
+                          f'--h:{L_((dfar - dn) / ky + th_)};--i:url(textures/{L["name"]}.png);--b:{L_(TW)} {L_(th_)}"></i></i>')
         # gray plane on the water that removes this band (and everything finer) with distance
-        if not B['fade']:
+        if not B['fade'] or not B['draw']:
             continue
         dfar = max(max(b_['layers'][0]['tile'] * M / TW * F * 1.02 for b_ in BANDS[:BANDS.index(B) + 1]), dfar) * 1.01
         near = max(dn, ds * M * .96)
@@ -500,7 +553,7 @@ css, html = build()
 <main role="img" aria-label="逆光的海面：低角度的太陽在畫面外的左上方，卷雲散在天空，海面上有一道通往海平線的波光">
 <div class="sky"></div>
 <div class="stage"><div class="sea"><div class="buf">
-{html}</div><div class="fv"></div><div class="fa"></div><div class="fb"></div><div class="fw"></div></div></div>
+{html}</div><div class="fv"></div><div class="fa"></div><div class="fb"></div><div class="fw"></div><div class="fn"></div></div></div>
 <div class="lip"></div>
 <div class="lens"></div>
 </main>

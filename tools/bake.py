@@ -67,7 +67,8 @@ def wave(L, seed):
     r = comp(ox) * 255 + (rng.random(ox.shape) - rng.random(ox.shape)) * .5
     gb = comp(oy) * 255 + (rng.random(ox.shape) - rng.random(ox.shape)) * .35
     rgb = np.stack([np.floor(r + .5), np.floor(gb + .25), np.floor(gb + .75)], -1)
-    Image.fromarray(np.clip(rgb, 0, 255).astype(np.uint8)).save(OUT / f"{L['name']}.png", optimize=True)
+    if L['draw']:
+        Image.fromarray(np.clip(rgb, 0, 255).astype(np.uint8)).save(OUT / f"{L['name']}.png", optimize=True)
     w = (np.abs(A) * K) ** 2
     kmean = (w * K).sum() / w.sum()
     return dict(fy=float(oy.std() / s2), fx=float(ox.std() / s2), lam=float(2 * math.pi / kmean),

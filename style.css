@@ -13,23 +13,19 @@
 /* --r lays the wave planes out coarser on tall windows, and --s (see .stage) computes the sea below the screen's
    resolution on dense ones: together they keep the tile memory of the planes under Chromium's 512 MB budget, past
    which layers stop being drawn. The tiers are measured, not derived. */
-@media (min-height: 1000px) { :root { --r: 1.25; } }
-@media (min-height: 1250px) { :root { --r: 1.56; } }
-@media (min-height: 1500px) { :root { --r: 2; } }
-@media (min-height: 1800px) { :root { --r: 2.5; } }
-@media (min-height: 2200px) { :root { --r: 3.2; } }
+@media (min-height: 1250px) { :root { --r: 1.5; } }
+@media (min-height: 1700px) { :root { --r: 3; } }
 @media (min-resolution: 1.5x) {
   :root { --s: 1.5; }
-  @media (min-height: 700px) { :root { --r: 1.25; } }
-  @media (min-height: 850px) { :root { --r: 1.56; } }
-  @media (min-height: 1000px) { :root { --r: 2; } }
-  @media (min-height: 1150px) { :root { --r: 2.5; } }
-  @media (min-height: 1300px) { :root { --r: 3; } }
-  @media (min-height: 1500px) { :root { --r: 3.5; } }
-  @media (min-height: 1800px) { :root { --r: 4.2; } }
+  @media (min-height: 1000px) { :root { --r: 1.25; } }
+  @media (min-height: 1200px) { :root { --r: 1.5; } }
+  @media (min-height: 1300px) { :root { --r: 2; } }
+  @media (min-height: 1700px) { :root { --r: 2.6; } }
 }
 @media (min-resolution: 2.5x) { :root { --s: 2.25; } }
-html, body { height: 100%; overflow: hidden; background: #000; }
+/* no painted page background (it would take a screen of tile memory): the dark colour scheme gives a dark backdrop */
+:root { color-scheme: dark; }
+html, body { height: 100%; overflow: hidden; }
 .sky, .lip { position: absolute; left: 50%; top: -8.0vh; width: 440vh; height: 50vh; margin-left: calc(-220vh + var(--dx) * 1vh);
   will-change: transform; animation: drift 700s ease-in-out infinite alternate;
   background: url(textures/sky.webp) 0 0 / 100% 100%; }
@@ -40,8 +36,8 @@ html, body { height: 100%; overflow: hidden; background: #000; }
 .stage { position: absolute; left: 0; top: 0; width: calc(100vw / var(--s)); height: calc(100vh / var(--s)); container-type: size;
   transform-origin: 0 0; transform-style: preserve-3d; transform: perspective(100000px) rotateX(.01deg) scale(var(--s)); }
 /* .sea is what the filter reads: the wave buffer on top (the only part the filter outputs, and the only part on
-   screen), and below it the four lookup images the filter combines it with */
-.sea { position: absolute; left: 50%; width: var(--w); margin-left: calc(var(--w) / -2); top: 40.0cqh; height: 300.0cqh; filter: var(--f); }
+   screen), and below it the four lookup images and the noise the filter combines it with */
+.sea { position: absolute; left: 50%; width: var(--w); margin-left: calc(var(--w) / -2); top: 40.0cqh; height: 360.0cqh; filter: var(--f); }
 .buf { position: absolute; left: 0; top: 0; width: 100%; height: 60.0cqh; overflow: hidden;
   background: #808080; perspective: 160.0cqh; perspective-origin: calc(50% + var(--dx) * 1cqh) 0; }
 .fv, .fa, .fb, .fw { position: absolute; left: 0; width: 100%; height: 60.0cqh; background: 0 0 / 100% 100% no-repeat; }
@@ -49,8 +45,12 @@ html, body { height: 100%; overflow: hidden; background: #000; }
 .fa { top: 120.0cqh; background-image: var(--ia); }
 .fb { top: 180.0cqh; background-image: var(--ib); }
 .fw { top: 240.0cqh; background-image: var(--iw); }
-/* the noise over the slope bias */
-.fv::after { content: ""; position: absolute; inset: 0; background: url(textures/nz.png) 0 0 / 9.6cqh 100% repeat-x; image-rendering: pixelated; opacity: 0.03042; }
+/* the sparkle noise: two sheets sliding past each other, so the pattern never stands still and never drifts */
+.fn { position: absolute; left: 0; top: 300.0cqh; width: 100%; height: 60.0cqh; overflow: hidden; }
+.fn::before, .fn::after { content: ""; position: absolute; inset: 0 -16.0cqh 0 0; background: url(textures/nz1.png) 0 0 / 16.0cqh 100% repeat-x;
+  image-rendering: pixelated; will-change: transform; animation: nz 12.31s linear infinite; }
+.fn::after { background-image: url(textures/nz2.png); opacity: .5; animation-duration: 14.15s; animation-direction: reverse; }
+@keyframes nz { to { transform: translate3d(-16.0cqh, 0, 0); } }
 body.raw .sea { filter: none; }
 /* the last few pixels of sea melt into the sky, as through a real lens */
 .lip { top: 40.0vh; height: .3vh; background-position: 0 -48vh; background-size: 440vh 50vh;
@@ -63,6 +63,9 @@ body.raw .sea { filter: none; }
 @keyframes drift { from { transform: translateX(-2vh); } to { transform: translateX(2vh); } }
 .p, .f { position: absolute; left: calc(50% + var(--dx) * 1cqh); top: 0; transform-origin: 50% 0; }
 .lx, .ly { position: absolute; display: block; will-change: transform; }
-@media (prefers-reduced-motion: reduce) { .lx, .ly, .sky, .lip { animation-play-state: paused; } }
+/* a plane reaches much further than its waves do (see wave_plane in tools/build.py): the texture is painted on the
+   near part only, and the empty rest of the layer costs no memory */
+.ly::before { content: ""; position: absolute; left: 0; right: 0; bottom: 0; height: var(--h); background: var(--i) 0 100% / var(--b); }
+@media (prefers-reduced-motion: reduce) { .lx, .ly, .sky, .lip, .fn::before, .fn::after { animation-play-state: paused; } }
 @keyframes mx { to { transform: translate3d(var(--t), 0, 0); } }
 @keyframes my { to { transform: translate3d(0, var(--t), 0); } }
