@@ -75,7 +75,32 @@ def wave(L, seed):
                 skew=float(((oy / oy.std()) ** 3).mean()))
 
 
+def slick():
+    """A tile of slicks: gray that the page lays over the finest wave planes (and over the sparkle noise), opaque
+    where the ripples are damped. The gray leans a few levels toward 'tilted away': glassy water mirrors lower sky."""
+    rng = np.random.default_rng(SLICK['seed'])
+    T = SLICK['tile']
+    KX, KY = np.meshgrid(np.fft.fftfreq(NX, 1 / NX) * 2 * math.pi / T, np.fft.fftfreq(NY, 1 / NY) * 2 * math.pi / T)
+    a = math.radians(SLICK['along'])
+    kp, kq = KX * math.sin(a) + KY * math.cos(a), KX * math.cos(a) - KY * math.sin(a)      # along the wind, across it
+    k = np.hypot(kp * SLICK['stretch'], kq); k[0, 0] = 1
+    amp = k ** -1.4 * np.exp(-(k * T / (2 * math.pi) / 80) ** 2) * (1 - np.exp(-(k * T / (2 * math.pi) / 5) ** 2))
+    amp[0, 0] = 0
+    n = np.fft.ifft2((rng.normal(size=k.shape) + 1j * rng.normal(size=k.shape)) * amp).real
+    n /= n.std()
+    t = np.quantile(n, 1 - SLICK['cover'])
+    m = smoothstep(t - .08, t + .14, n) * SLICK['depth']                    # a fairly sharp border, as a film has
+    print(f'slick: {100 * (m > .05).mean():.0f}% of the water, mean damping {m.mean():.2f}')
+    # the wave planes drawn after the slicks thin them out: only this share of the gray's offset reaches the buffer
+    share = sum(L['sigma'] for L in LAYERS if L['band'] in 'ab') / sum(L['sigma'] for L in LAYERS)
+    g = 128 - SLICK['lift'] / share
+    img = np.stack([np.full(m.shape, 128.), np.full(m.shape, g), np.full(m.shape, g), m * 255 + rng.random(m.shape) - .5], -1)
+    Image.fromarray(np.clip(img + .5, 0, 255).astype(np.uint8), 'RGBA').save(OUT / 'slick.png', optimize=True)
+
+
 if __name__ == '__main__':
+    if len(sys.argv) == 1 or 'slick' in sys.argv[1:]:
+        slick()
     meta = {}
     for i, L in enumerate(LAYERS):
         if len(sys.argv) > 1 and L['name'] not in sys.argv[1:]:
